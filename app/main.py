@@ -50,6 +50,7 @@ class DownloadReq(BaseModel):
     id: str
     title: str = ""
     artist: str = ""
+    duration: int | None = None
 
 
 @app.post("/api/download", status_code=202)

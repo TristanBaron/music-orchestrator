@@ -73,3 +73,40 @@ def test_download_dispatch(monkeypatch):
         return j
     j = asyncio.run(go())
     assert j["status"] == "completed" and calls == ["https://play.qobuz.com/album/42"] and refreshed
+
+def test_ytmusic_item_redirected_to_qobuz(monkeypatch):
+    async def qs(query, kind, lim):
+        return [{"source": "qobuz", "type": "track", "id": "77", "title": "15 Step", "artist": "Radiohead", "duration": 238}]
+    monkeypatch.setattr(jobs.qobuz, "search", qs)
+    calls = []
+    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url: (calls.append(url) or (True, "ok")))
+    monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
+
+    async def go():
+        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt1", "title": "15 Step", "artist": "Radiohead", "duration": 237})
+        for _ in range(50):
+            if j["status"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+        return j
+    j = asyncio.run(go())
+    assert j["source"] == "qobuz" and calls == ["https://play.qobuz.com/track/77"] and j["note"]
+
+
+def test_ytmusic_item_falls_back_to_yubal(monkeypatch):
+    async def qs(query, kind, lim):
+        return [{"source": "qobuz", "type": "track", "id": "1", "title": "Other", "artist": "Nobody", "duration": 100}]
+    monkeypatch.setattr(jobs.qobuz, "search", qs)
+    used = []
+
+    async def fake_yubal(job, req):
+        used.append(req["id"]); job["status"] = "completed"
+    monkeypatch.setattr(jobs, "_run_yubal", fake_yubal)
+    monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
+
+    async def go():
+        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt2", "title": "Bootleg Mix", "artist": "DJ X"})
+        await asyncio.sleep(0.3)
+        return j
+    j = asyncio.run(go())
+    assert used == ["yt2"] and j["source"] == "ytmusic"

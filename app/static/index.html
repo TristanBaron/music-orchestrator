@@ -85,7 +85,7 @@ $('#results').addEventListener('click', async e => {
   b.disabled = true; b.textContent = 'Demandé';
   try {
     const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist }) });
+      body: JSON.stringify({ source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist, duration:r.duration }) });
     if (!res.ok) throw new Error(res.status);
     loadJobs();
   } catch (err) { b.disabled = false; b.textContent = 'Réessayer'; }
@@ -99,7 +99,7 @@ async function loadJobs() {
     $('#jobs').innerHTML = jobs.map(j => `
       <div class="row"><div class="meta">
         <div class="title">${esc(j.title || j.id)}</div>
-        <div class="sub">${esc(j.artist)} · ${j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
+        <div class="sub">${esc(j.artist)} · ${j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
         ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
       </div></div>`).join('');
   } catch (_) {}
