@@ -26,7 +26,7 @@ async def health():
 
 
 @app.get("/api/search")
-async def search(q: str, type: Literal["track", "album"] = "track", dedupe: bool = True):
+async def search(q: str, type: Literal["track", "album"] = "track"):
     q = q.strip()
     if len(q) < 2:
         raise HTTPException(400, "requête trop courte")
@@ -44,9 +44,8 @@ async def search(q: str, type: Literal["track", "album"] = "track", dedupe: bool
     for y in y_res:
         best = max((matching.score(y, qi) for qi in q_res), default=0.0)
         y["match"] = round(best, 2)
-        # Règle de dispatch : si ça existe sur Qobuz, on masque la version YouTube.
-        if dedupe and best >= config.MATCH_THRESHOLD:
-            continue
+        # Doublon d'un résultat Qobuz : on le signale, c'est la page qui le masque ou l'affiche.
+        y["duplicate"] = best >= config.MATCH_THRESHOLD
         results.append(y)
     return {"results": results, "errors": errors}
 

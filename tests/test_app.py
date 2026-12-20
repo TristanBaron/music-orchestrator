@@ -41,9 +41,9 @@ def test_search_merges_and_dedupes(monkeypatch):
     monkeypatch.setattr(main.ytm, "search", y)
     c = TestClient(main.app)
     r = c.get("/api/search", params={"q": "creep"}).json()
-    assert [x["id"] for x in r["results"]] == ["1", "b"]
-    r = c.get("/api/search", params={"q": "creep", "dedupe": "false"}).json()
     assert [x["id"] for x in r["results"]] == ["1", "a", "b"]
+    dup = {x["id"]: x.get("duplicate") for x in r["results"] if x["source"] == "ytmusic"}
+    assert dup == {"a": True, "b": False}
 
 
 def test_one_source_down(monkeypatch):

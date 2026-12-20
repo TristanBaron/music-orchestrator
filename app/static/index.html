@@ -48,7 +48,7 @@
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let current = [];
+let current = [], visible = [];
 
 function cover(r) { return r.cover ? `<img src="${esc(r.cover)}" loading="lazy" alt="">` : '<div class="ph"></div>'; }
 function dur(s) { return s ? `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}` : ''; }
@@ -58,7 +58,7 @@ $('#f').addEventListener('submit', async e => {
   const q = $('#q').value.trim(); if (q.length < 2) return;
   $('#results').innerHTML = '<div class="msg">Recherche…</div>'; $('#errs').innerHTML = '';
   try {
-    const p = new URLSearchParams({ q, type: $('#type').value, dedupe: !$('#dups').checked });
+    const p = new URLSearchParams({ q, type: $('#type').value });
     const r = await fetch('api/search?' + p);
     if (!r.ok) throw new Error((await r.json()).detail || r.status);
     const data = await r.json();
@@ -69,8 +69,9 @@ $('#f').addEventListener('submit', async e => {
 });
 
 function render() {
-  if (!current.length) { $('#results').innerHTML = '<div class="msg">Aucun résultat.</div>'; return; }
-  $('#results').innerHTML = current.map((r, i) => `
+  visible = current.filter(r => !r.duplicate || $('#dups').checked);
+  if (!visible.length) { $('#results').innerHTML = current.length ? '' : '<div class="msg">Aucun résultat.</div>'; return; }
+  $('#results').innerHTML = visible.map((r, i) => `
     <div class="row">${cover(r)}
       <div class="meta">
         <div class="title">${esc(r.title)}</div>
@@ -81,9 +82,10 @@ function render() {
     </div>`).join('');
 }
 
+$('#dups').addEventListener('change', render);
 $('#results').addEventListener('click', async e => {
   const b = e.target.closest('button[data-i]'); if (!b) return;
-  const r = current[+b.dataset.i];
+  const r = visible[+b.dataset.i];
   b.disabled = true; b.textContent = 'Demandé';
   try {
     const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
