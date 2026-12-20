@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Télécharger de la musique</title>
+<style>
+  :root { --bg:#101010; --panel:#1b1b1b; --line:#2c2c2c; --text:#e8e8e8; --muted:#9a9a9a; --accent:#00a4dc; --ok:#4caf7d; --err:#e5534b; }
+  @media (prefers-color-scheme: light) { :root:not([data-force-dark]) { --bg:#f4f4f4; --panel:#fff; --line:#ddd; --text:#1a1a1a; --muted:#666; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:20px 16px 60px; }
+  form { display:flex; gap:8px; flex-wrap:wrap; }
+  input[type=search] { flex:1 1 240px; padding:11px 14px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:16px; }
+  button, select { padding:11px 16px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:15px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .opts { margin:10px 0 18px; color:var(--muted); font-size:13px; }
+  .row { display:flex; align-items:center; gap:12px; padding:10px; border-bottom:1px solid var(--line); }
+  .row img, .row .ph { width:52px; height:52px; border-radius:6px; object-fit:cover; background:var(--panel); flex:none; }
+  .meta { flex:1; min-width:0; }
+  .title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sub { color:var(--muted); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:99px; border:1px solid currentColor; flex:none; }
+  .badge.qobuz { color:#ffb020; } .badge.ytmusic { color:#ff5a5a; }
+  h2 { font-size:14px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:28px 0 6px; }
+  .st-completed { color:var(--ok); } .st-failed { color:var(--err); } .st-downloading { color:var(--accent); }
+  .msg { color:var(--muted); padding:14px 4px; }
+  .err { color:var(--err); font-size:13px; padding:4px; }
+  progress { width:100%; height:4px; }
+</style>
+</head>
+<body>
+<main>
+  <form id="f">
+    <input type="search" id="q" placeholder="Artiste, titre, album…" autofocus>
+    <select id="type"><option value="track">Titres</option><option value="album">Albums</option></select>
+    <button class="primary">Chercher</button>
+  </form>
+  <div class="opts"><label><input type="checkbox" id="dups"> Afficher aussi les versions YouTube déjà disponibles sur Qobuz</label></div>
+  <div id="errs"></div>
+  <div id="results"></div>
+  <h2>Téléchargements</h2>
+  <div id="jobs"><div class="msg">Aucun pour l'instant.</div></div>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let current = [];
+
+function cover(r) { return r.cover ? `<img src="${esc(r.cover)}" loading="lazy" alt="">` : '<div class="ph"></div>'; }
+function dur(s) { return s ? `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}` : ''; }
+
+$('#f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('#q').value.trim(); if (q.length < 2) return;
+  $('#results').innerHTML = '<div class="msg">Recherche…</div>'; $('#errs').innerHTML = '';
+  try {
+    const p = new URLSearchParams({ q, type: $('#type').value, dedupe: !$('#dups').checked });
+    const r = await fetch('api/search?' + p);
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+    const data = await r.json();
+    current = data.results;
+    $('#errs').innerHTML = Object.entries(data.errors).map(([k,v]) => `<div class="err">${esc(k)} indisponible : ${esc(v)}</div>`).join('');
+    render();
+  } catch (err) { $('#results').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+});
+
+function render() {
+  if (!current.length) { $('#results').innerHTML = '<div class="msg">Aucun résultat.</div>'; return; }
+  $('#results').innerHTML = current.map((r, i) => `
+    <div class="row">${cover(r)}
+      <div class="meta">
+        <div class="title">${esc(r.title)}</div>
+        <div class="sub">${esc(r.artist)}${r.album && r.type==='track' ? ' · ' + esc(r.album) : ''}${r.year ? ' · ' + esc(r.year) : ''}${r.duration ? ' · ' + dur(r.duration) : ''}</div>
+      </div>
+      <span class="badge ${r.source}">${r.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'}</span>
+      <button data-i="${i}">Télécharger</button>
+    </div>`).join('');
+}
+
+$('#results').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-i]'); if (!b) return;
+  const r = current[+b.dataset.i];
+  b.disabled = true; b.textContent = 'Demandé';
+  try {
+    const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist }) });
+    if (!res.ok) throw new Error(res.status);
+    loadJobs();
+  } catch (err) { b.disabled = false; b.textContent = 'Réessayer'; }
+});
+
+const LABEL = { queued:'En attente', downloading:'Téléchargement', completed:'Terminé', failed:'Échec' };
+async function loadJobs() {
+  try {
+    const jobs = await (await fetch('api/jobs')).json();
+    if (!jobs.length) return;
+    $('#jobs').innerHTML = jobs.map(j => `
+      <div class="row"><div class="meta">
+        <div class="title">${esc(j.title || j.id)}</div>
+        <div class="sub">${esc(j.artist)} · ${j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
+        ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
+      </div></div>`).join('');
+  } catch (_) {}
+}
+loadJobs(); setInterval(loadJobs, 3000);
+</script>
+</body>
+</html>
