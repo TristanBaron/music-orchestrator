@@ -15,7 +15,7 @@ def _strip_accents(s: str) -> str:
 
 def normalize(s: str) -> str:
     s = _strip_accents(s or "").lower().replace("&", " and ")
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    s = re.sub(r"[\W_]+", " ", s)  # garde toutes les lettres (japonais, cyrillique…), pas seulement a-z
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -36,15 +36,22 @@ def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+_SPLIT = re.compile(r"\s*(?:,|&|/|;|\band\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b)\s*", re.I)
+
+
+def _names(artists: str) -> set[str]:
+    return {n for n in (normalize(p) for p in _SPLIT.split(artists or "")) if n}
+
+
 def artist_score(a: str, b: str) -> float:
     na, nb = normalize(a), normalize(b)
     if not na or not nb:
         return 0.0
-    if na == nb or na in nb or nb in na:
+    # Même liste d'artistes, ou au moins un artiste en commun (« Daft Punk » / « Daft Punk, Pharrell »).
+    if na == nb or _names(a) & _names(b):
         return 1.0
     ta, tb = set(na.split()), set(nb.split())
-    overlap = len(ta & tb) / max(1, min(len(ta), len(tb)))
-    return max(_ratio(na, nb), overlap)
+    return max(_ratio(na, nb), len(ta & tb) / max(len(ta), len(tb)))
 
 
 def score(a: dict, b: dict) -> float:
@@ -52,9 +59,16 @@ def score(a: dict, b: dict) -> float:
     title = _ratio(core_title(a["title"]), core_title(b["title"]))
     art = artist_score(a.get("artist", ""), b.get("artist", ""))
     s = 0.6 * title + 0.4 * art
+    if art < 0.7:  # un autre artiste (reprise, hommage…) : même titre ne suffit pas
+        s -= 0.25
     if variants(a["title"]) != variants(b["title"]):
         s -= 0.4
     da, db = a.get("duration"), b.get("duration")
     if a.get("type") == "track" and da and db and abs(da - db) > 6:
         s -= 0.3
     return max(0.0, min(1.0, s))
+
+
+def strip_brackets(title: str) -> str:
+    """Titre sans (Remastered 2011), [Live], etc., accents et ponctuation conservés."""
+    return re.sub(r"\s+", " ", _BRACKETS.sub(" ", title or "")).strip()

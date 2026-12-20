@@ -1,4 +1,5 @@
 import asyncio
+import re
 from pathlib import Path
 from typing import Literal
 from contextlib import asynccontextmanager
@@ -8,7 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, jobs, matching, qobuz, ytm
+from . import config, db, deezer, jobs, matching, qobuz, ytm
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -67,6 +68,32 @@ async def download(req: DownloadReq):
 @app.get("/api/jobs")
 async def list_jobs():
     return sorted(jobs.JOBS.values(), key=lambda j: j["created"], reverse=True)[:50]
+
+_ID = re.compile(r"[A-Za-z0-9_-]{5,64}")
+
+@app.get("/api/preview/deezer")
+async def preview_deezer(type: Literal["track", "album"], title: str, artist: str = "", duration: int | None = None):
+    try:
+        res = await deezer.find_preview(type, title, artist, duration)
+    except Exception as e:
+        raise HTTPException(502, str(e)[:200])
+    if not res:
+        raise HTTPException(404, "Aucun extrait correspondant sur Deezer")
+    return res
+
+
+@app.get("/api/preview/youtube")
+async def preview_youtube(source: Literal["qobuz", "ytmusic"], type: Literal["track", "album"], id: str,
+                          title: str = "", artist: str = "", duration: int | None = None):
+    if source == "ytmusic" and not _ID.fullmatch(id):
+        raise HTTPException(400, "identifiant invalide")
+    try:
+        res = await ytm.resolve_embed(type, source, id, title, artist, duration)
+    except Exception as e:
+        raise HTTPException(502, str(e)[:200])
+    if not res:
+        raise HTTPException(404, "Aucune vidéo correspondante sur YouTube Music")
+    return res
 
 @app.get("/api/history")
 async def history(limit: int = 200):

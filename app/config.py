@@ -16,3 +16,6 @@ SEARCH_LIMIT = int(os.getenv("SEARCH_LIMIT", "12"))
 
 # Dossier persistant (base SQLite de l'historique). À monter en volume.
 DATA_DIR = os.getenv("DATA_DIR", "/data")
+
+# Seuil de correspondance pour les aperçus (plus tolérant que le dispatch : on veut juste reconnaître le titre).
+PREVIEW_THRESHOLD = float(os.getenv("PREVIEW_THRESHOLD", "0.75"))

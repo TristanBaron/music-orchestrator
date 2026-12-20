@@ -28,6 +28,29 @@
   .msg { color:var(--muted); padding:14px 4px; }
   .err { color:var(--err); font-size:13px; padding:4px; }
   progress { width:100%; height:4px; }
+  .badge { margin-right:6px; }
+  .item { border-bottom:1px solid var(--line); }
+  .item .row { border-bottom:0; }
+  .side { display:flex; align-items:center; gap:8px; flex:none; }
+  .side button { padding:9px 12px; font-size:14px; white-space:nowrap; }
+  button.ghost { background:transparent; }
+  button.on { border-color:var(--accent); color:var(--accent); }
+  .panel { padding:2px 10px 14px 74px; }
+  .panel audio { display:block; width:100%; max-width:520px; }
+  .panel .lbl { color:var(--muted); font-size:13px; margin:0 0 6px; }
+  .panel a { color:var(--accent); }
+  .ytwrap { position:relative; width:100%; max-width:520px; aspect-ratio:16/9; background:#000; border-radius:8px; overflow:hidden; }
+  .ytwrap iframe { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  @media (max-width:640px) {
+    main { padding:14px 12px 60px; }
+    .item .row { flex-wrap:wrap; }
+    .item .meta { flex:1 1 0; }
+    .item .sub { white-space:normal; }
+    .side { flex:1 1 100%; }
+    .side button { flex:1 1 0; min-height:44px; padding:10px 6px; }
+    .panel { padding:2px 10px 14px; }
+    button, select { min-height:44px; }
+  }
 </style>
 </head>
 <body>
@@ -69,23 +92,34 @@ $('#f').addEventListener('submit', async e => {
 });
 
 function render() {
+  stopPreview();
   visible = current.filter(r => !r.duplicate || $('#dups').checked);
   if (!visible.length) { $('#results').innerHTML = current.length ? '' : '<div class="msg">Aucun résultat.</div>'; return; }
   $('#results').innerHTML = visible.map((r, i) => `
-    <div class="row">${cover(r)}
-      <div class="meta">
-        <div class="title">${esc(r.title)}</div>
-        <div class="sub">${esc(r.artist)}${r.album && r.type==='track' ? ' · ' + esc(r.album) : ''}${r.year ? ' · ' + esc(r.year) : ''}${r.duration ? ' · ' + dur(r.duration) : ''}</div>
+    <div class="item">
+      <div class="row">${cover(r)}
+        <div class="meta">
+          <div class="title">${esc(r.title)}</div>
+          <div class="sub"><span class="badge ${r.source}">${r.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'}</span>${esc(r.artist)}${r.album && r.type==='track' ? ' · ' + esc(r.album) : ''}${r.year ? ' · ' + esc(r.year) : ''}${r.duration ? ' · ' + dur(r.duration) : ''}</div>
+        </div>
+        <div class="side">
+          <button class="ghost" data-act="deezer" data-i="${i}" title="Écouter un extrait de 30 s (Deezer)">▶ Deezer</button>
+          <button class="ghost" data-act="youtube" data-i="${i}" title="Écouter sur YouTube">▶ YouTube</button>
+          <button data-act="dl" data-i="${i}">Télécharger</button>
+        </div>
       </div>
-      <span class="badge ${r.source}">${r.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'}</span>
-      <button data-i="${i}">Télécharger</button>
+      <div class="panel" hidden></div>
     </div>`).join('');
 }
 
 $('#dups').addEventListener('change', render);
-$('#results').addEventListener('click', async e => {
-  const b = e.target.closest('button[data-i]'); if (!b) return;
+$('#results').addEventListener('click', e => {
+  const b = e.target.closest('button[data-act]'); if (!b) return;
   const r = visible[+b.dataset.i];
+  if (b.dataset.act === 'dl') download(b, r); else togglePreview(b, r, b.dataset.act);
+});
+
+async function download(b, r) {
   b.disabled = true; b.textContent = 'Demandé';
   try {
     const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
@@ -93,7 +127,56 @@ $('#results').addEventListener('click', async e => {
     if (!res.ok) throw new Error(res.status);
     loadJobs();
   } catch (err) { b.disabled = false; b.textContent = 'Réessayer'; }
-});
+}
+
+// ---- Aperçus : un seul lecteur à la fois (Deezer = extrait 30 s, YouTube = lecteur intégré)
+let player = null;
+function stopPreview() {
+  if (!player) return;
+  if (player.audio) player.audio.pause();
+  player.panel.hidden = true; player.panel.innerHTML = '';
+  player.btn.classList.remove('on');
+  player = null;
+}
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    let msg = 'Erreur ' + res.status;
+    try { msg = (await res.json()).detail || msg; } catch (_) {}
+    throw new Error(typeof msg === 'string' ? msg : 'Erreur ' + res.status);
+  }
+  return res.json();
+}
+async function togglePreview(btn, r, kind) {
+  const same = player && player.btn === btn;
+  stopPreview();
+  if (same) return;
+  const panel = btn.closest('.item').querySelector('.panel');
+  const me = player = { btn, panel, audio: null };
+  btn.classList.add('on');
+  panel.hidden = false;
+  panel.innerHTML = '<div class="lbl">Recherche…</div>';
+  try {
+    const q = new URLSearchParams({ type: r.type, title: r.title, artist: r.artist || '' });
+    if (r.duration) q.set('duration', r.duration);
+    if (kind === 'deezer') {
+      const d = await getJSON('api/preview/deezer?' + q);
+      if (player !== me) return;
+      panel.innerHTML = `<div class="lbl">Extrait Deezer · ${esc(d.title)} — ${esc(d.artist)}${d.note ? ' (' + esc(d.note) + ')' : ''}</div>
+        <audio controls preload="auto" src="${esc(d.url)}"></audio>`;
+      me.audio = panel.querySelector('audio');
+      me.audio.play().catch(() => {});  // refusé sur mobile hors d'un geste : le lecteur reste utilisable
+    } else {
+      q.set('source', r.source); q.set('id', r.id);
+      const d = await getJSON('api/preview/youtube?' + q);
+      if (player !== me) return;
+      panel.innerHTML = `<div class="ytwrap"><iframe src="${esc(d.embed)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>
+        <div class="lbl" style="margin-top:6px"><a href="${esc(d.link)}" target="_blank" rel="noopener">Ouvrir sur YouTube Music</a> si la vidéo ne se lance pas</div>`;
+    }
+  } catch (err) {
+    if (player === me) panel.innerHTML = `<div class="lbl err">${esc(err.message)}</div>`;
+  }
+}
 
 const LABEL = { queued:'En attente', downloading:'Téléchargement', completed:'Terminé', failed:'Échec' };
 const srcName = j => j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music';

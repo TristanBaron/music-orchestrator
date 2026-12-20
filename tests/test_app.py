@@ -135,3 +135,111 @@ def test_history_endpoint(tmp_path, monkeypatch):
         r = c.get("/api/history").json()
     assert [j["id"] for j in r] == ["x1"]
     monkeypatch.setattr(db, "_conn", None)
+
+def test_tribute_band_is_not_the_original_artist():
+    assert matching.score(T("Creep", "Radiohead Tribute Band", 238), T("Creep", "Radiohead", 238)) < 0.7
+
+
+def test_non_latin_titles_still_match():
+    a = T("死神", "Creepy Nuts", 200)
+    assert matching.score(a, T("死神", "Creepy Nuts", 201)) >= 0.85
+    assert matching.score(a, T("夜行性", "Creepy Nuts", 200)) < 0.85
+
+
+# ---------------- Aperçus ----------------
+def _fake_deezer(monkeypatch, routes):
+    from app import deezer
+    deezer._cache.clear()
+    calls = []
+
+    async def fake_get(path, params=None):
+        calls.append((path, (params or {}).get("q")))
+        for (p, needle), data in routes.items():
+            if path == p and (needle is None or needle in (params or {}).get("q", "")):
+                return data
+        return {"data": []}
+    monkeypatch.setattr(deezer, "_get", fake_get)
+    return calls
+
+
+def _dz(title, artist, dur, preview="http://cdn/x.mp3"):
+    return {"id": 1, "title": title, "duration": dur, "preview": preview, "artist": {"name": artist}}
+
+
+def test_deezer_track_picks_right_version_and_forces_https(monkeypatch):
+    from app import deezer
+    _fake_deezer(monkeypatch, {("/search/track", None): {"data": [
+        _dz("Creep (Live)", "Radiohead", 240, "http://cdn/live.mp3"),
+        _dz("Creep", "Radiohead Tribute Band", 238, "http://cdn/tribute.mp3"),
+        _dz("Creep", "Radiohead", 238, "http://cdn/studio.mp3"),
+    ]}})
+    res = asyncio.run(deezer.find_preview("track", "Creep (Remastered)", "Radiohead", 238))
+    assert res["url"] == "https://cdn/studio.mp3"
+
+
+def test_deezer_falls_back_to_plain_query(monkeypatch):
+    from app import deezer
+    calls = _fake_deezer(monkeypatch, {("/search/track", "Daft Punk Get Lucky"): {"data": [
+        _dz("Get Lucky", "Daft Punk", 369)]}})
+    res = asyncio.run(deezer.find_preview("track", "Get Lucky", "Daft Punk, Pharrell Williams", 369))
+    assert res and len(calls) == 2 and calls[0][1].startswith('artist:"Daft Punk"')
+
+
+def test_deezer_no_match_and_cache(monkeypatch):
+    from app import deezer
+    calls = _fake_deezer(monkeypatch, {("/search/track", None): {"data": [_dz("Other Song", "Nobody", 100)]}})
+    assert asyncio.run(deezer.find_preview("track", "Bootleg", "DJ X", 200)) is None
+    n = len(calls)
+    assert asyncio.run(deezer.find_preview("track", "Bootleg", "DJ X", 200)) is None
+    assert len(calls) == n  # résultat négatif mis en cache
+
+
+def test_deezer_album_uses_first_previewable_track(monkeypatch):
+    from app import deezer
+    _fake_deezer(monkeypatch, {
+        ("/search/album", None): {"data": [{"id": 9, "title": "OK Computer", "artist": {"name": "Radiohead"}}]},
+        ("/album/9/tracks", None): {"data": [
+            {"title": "Airbag", "preview": "", "artist": {"name": "Radiohead"}},
+            {"title": "Paranoid Android", "preview": "http://cdn/pa.mp3", "artist": {"name": "Radiohead"}}]}})
+    res = asyncio.run(deezer.find_preview("album", "OK Computer", "Radiohead"))
+    assert res["title"] == "Paranoid Android" and res["url"].startswith("https://") and res["note"]
+
+
+def test_preview_endpoints(monkeypatch):
+    c = TestClient(main.app)
+
+    async def none(*a, **k):
+        return None
+    monkeypatch.setattr(main.deezer, "find_preview", none)
+    assert c.get("/api/preview/deezer", params={"type": "track", "title": "x", "artist": "y"}).status_code == 404
+
+    async def found(*a, **k):
+        return {"url": "https://cdn/x.mp3", "title": "T", "artist": "A", "note": ""}
+    monkeypatch.setattr(main.deezer, "find_preview", found)
+    assert c.get("/api/preview/deezer", params={"type": "track", "title": "x"}).json()["url"].endswith("x.mp3")
+
+    async def boom(*a, **k):
+        raise RuntimeError("Deezer indisponible")
+    monkeypatch.setattr(main.deezer, "find_preview", boom)
+    assert c.get("/api/preview/deezer", params={"type": "track", "title": "x"}).status_code == 502
+
+    # id YouTube invalide : refusé avant tout appel
+    r = c.get("/api/preview/youtube", params={"source": "ytmusic", "type": "track", "id": "a?b=c&x", "title": "t"})
+    assert r.status_code == 400
+
+
+def test_youtube_embed_resolution(monkeypatch):
+    from app import ytm
+    # Résultat YouTube : l'identifiant sert directement
+    r = ytm._embed_info("track", "ytmusic", "dQw4w9WgXcQ", "t", "a", 100)
+    assert "embed/dQw4w9WgXcQ" in r["embed"] and r["link"].endswith("v=dQw4w9WgXcQ")
+    # Résultat Qobuz : on cherche la vidéo correspondante
+    monkeypatch.setattr(ytm, "_search_sync", lambda q, kind, lim: [
+        {"id": "WRONG", "title": "Creep (Live)", "artist": "Radiohead", "duration": 240, "type": "track"},
+        {"id": "RIGHT123", "title": "Creep", "artist": "Radiohead", "duration": 239, "type": "track"}])
+    r = ytm._embed_info("track", "qobuz", "33933680", "Creep", "Radiohead", 238)
+    assert "embed/RIGHT123" in r["embed"]
+    # Aucune correspondance
+    monkeypatch.setattr(ytm, "_search_sync", lambda q, kind, lim: [
+        {"id": "X1234567", "title": "Other", "artist": "Nobody", "duration": 10, "type": "track"}])
+    assert ytm._embed_info("track", "qobuz", "1", "Creep", "Radiohead", 238) is None
