@@ -1,15 +1,22 @@
 import asyncio
 from pathlib import Path
 from typing import Literal
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, jobs, matching, qobuz, ytm
+from . import config, db, jobs, matching, qobuz, ytm
 
-app = FastAPI(title="Music orchestrator")
+@asynccontextmanager
+async def lifespan(_app):
+    db.init()
+    yield
+
+
+app = FastAPI(title="Music orchestrator", lifespan=lifespan)
 STATIC = Path(__file__).parent / "static"
 
 
@@ -62,6 +69,9 @@ async def download(req: DownloadReq):
 async def list_jobs():
     return sorted(jobs.JOBS.values(), key=lambda j: j["created"], reverse=True)[:50]
 
+@app.get("/api/history")
+async def history(limit: int = 200):
+    return db.recent(min(max(limit, 1), 1000))
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 

@@ -13,5 +13,6 @@ services:
       MATCH_THRESHOLD: "0.85"
       # QOBUZ_OUT_DIR: /downloads       # optionnal, otherwise folder of config.ini from qobuz-dl
     volumes:
+      - /mnt/tank/configs/music-orchestrator:/data
       - /var/run/docker.sock:/var/run/docker.sock
     # networks: [media]

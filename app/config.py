@@ -13,3 +13,6 @@ JELLYFIN_REFRESH_DELAY = int(os.getenv("JELLYFIN_REFRESH_DELAY", "20"))
 
 MATCH_THRESHOLD = float(os.getenv("MATCH_THRESHOLD", "0.85"))
 SEARCH_LIMIT = int(os.getenv("SEARCH_LIMIT", "12"))
+
+# Dossier persistant (base SQLite de l'historique). À monter en volume.
+DATA_DIR = os.getenv("DATA_DIR", "/data")

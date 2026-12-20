@@ -110,3 +110,28 @@ def test_ytmusic_item_falls_back_to_yubal(monkeypatch):
         return j
     j = asyncio.run(go())
     assert used == ["yt2"] and j["source"] == "ytmusic"
+
+def test_history_persists_and_marks_interrupted(tmp_path, monkeypatch):
+    from app import db, config
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    db.init()
+    base = {"source": "qobuz", "type": "track", "title": "T", "artist": "A", "detail": "", "note": ""}
+    db.save({**base, "id": "done", "status": "completed", "created": 2.0})
+    db.save({**base, "id": "stuck", "status": "downloading", "created": 1.0})
+    db.init()  # simule un redémarrage
+    rows = {r["id"]: r for r in db.recent()}
+    assert rows["done"]["status"] == "completed"
+    assert rows["stuck"]["status"] == "failed" and "redémarrage" in rows["stuck"]["detail"]
+    assert [r["id"] for r in db.recent()] == ["done", "stuck"]
+    monkeypatch.setattr(db, "_conn", None)
+
+
+def test_history_endpoint(tmp_path, monkeypatch):
+    from app import db, config
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    with TestClient(main.app) as c:   # lance le lifespan => db.init()
+        db.save({"id": "x1", "source": "ytmusic", "type": "album", "title": "T", "artist": "A",
+                 "status": "completed", "detail": "", "note": "", "created": 5.0})
+        r = c.get("/api/history").json()
+    assert [j["id"] for j in r] == ["x1"]
+    monkeypatch.setattr(db, "_conn", None)

@@ -5,7 +5,7 @@ import uuid
 
 import httpx
 
-from . import config, jellyfin, matching, qobuz, ytm
+from . import config, db, jellyfin, matching, qobuz, ytm
 
 JOBS: dict[str, dict] = {}
 _qobuz_lock = asyncio.Semaphore(1)  # un seul qobuz-dl à la fois (rate limit + base de suivi)
@@ -25,6 +25,7 @@ def _new(req: dict) -> dict:
         "created": time.time(),
     }
     JOBS[job["id"]] = job
+    db.save(job)
     return job
 
 
@@ -40,6 +41,7 @@ async def _guard(job: dict, coro):
         await coro
     except Exception as e:
         job.update(status="failed", detail=str(e)[:400])
+    db.save(job)
     if job["status"] == "completed":
         jellyfin.schedule_refresh()
 

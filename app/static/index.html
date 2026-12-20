@@ -40,8 +40,10 @@
   <div class="opts"><label><input type="checkbox" id="dups"> Afficher aussi les versions YouTube déjà disponibles sur Qobuz</label></div>
   <div id="errs"></div>
   <div id="results"></div>
-  <h2>Téléchargements</h2>
-  <div id="jobs"><div class="msg">Aucun pour l'instant.</div></div>
+  <div id="active-wrap" hidden><h2>En cours</h2><div id="jobs"></div></div>
+  <h2>Historique</h2>
+  <input type="search" id="hq" placeholder="Filtrer l'historique…" style="width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);margin-bottom:6px">
+  <div id="history"><div class="msg">Chargement…</div></div>
 </main>
 <script>
 const $ = s => document.querySelector(s);
@@ -92,19 +94,40 @@ $('#results').addEventListener('click', async e => {
 });
 
 const LABEL = { queued:'En attente', downloading:'Téléchargement', completed:'Terminé', failed:'Échec' };
+const srcName = j => j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music';
+const fmtDate = t => new Date(t * 1000).toLocaleString('fr-FR', { dateStyle:'short', timeStyle:'short' });
+function jobRow(j, withDate) {
+  return `<div class="row"><div class="meta">
+    <div class="title">${esc(j.title || j.id)}</div>
+    <div class="sub">${esc(j.artist)} · ${srcName(j)}${withDate ? ' · ' + fmtDate(j.created) : ''} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
+    ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
+  </div></div>`;
+}
+
+let history = [], active = new Set();
+function renderHistory() {
+  const f = $('#hq').value.trim().toLowerCase();
+  const list = history.filter(j => !f || ((j.title || '') + ' ' + (j.artist || '')).toLowerCase().includes(f));
+  $('#history').innerHTML = list.length ? list.map(j => jobRow(j, true)).join('') : '<div class="msg">Aucun téléchargement.</div>';
+}
+async function loadHistory() {
+  try { history = await (await fetch('api/history')).json(); renderHistory(); } catch (_) {}
+}
+$('#hq').addEventListener('input', renderHistory);
+
 async function loadJobs() {
   try {
     const jobs = await (await fetch('api/jobs')).json();
-    if (!jobs.length) return;
-    $('#jobs').innerHTML = jobs.map(j => `
-      <div class="row"><div class="meta">
-        <div class="title">${esc(j.title || j.id)}</div>
-        <div class="sub">${esc(j.artist)} · ${j.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
-        ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
-      </div></div>`).join('');
+    const running = jobs.filter(j => j.status === 'queued' || j.status === 'downloading');
+    const ids = new Set(running.map(j => j.id));
+    const someFinished = [...active].some(id => !ids.has(id));
+    active = ids;
+    $('#active-wrap').hidden = !running.length;
+    $('#jobs').innerHTML = running.map(j => jobRow(j, false)).join('');
+    if (someFinished) loadHistory();
   } catch (_) {}
 }
-loadJobs(); setInterval(loadJobs, 3000);
+loadHistory(); loadJobs(); setInterval(loadJobs, 3000);
 </script>
 </body>
 </html>
