@@ -1,6 +1,6 @@
 services:
   music-orchestrator:
-    image: ghcr.io/TristanBaron/music-orchestrator:latest
+    image: ghcr.io/tristanbaron/music-orchestrator:latest
     container_name: music-orchestrator
     restart: unless-stopped
     ports:
