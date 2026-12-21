@@ -19,3 +19,6 @@ DATA_DIR = os.getenv("DATA_DIR", "/data")
 
 # Seuil de correspondance pour les aperçus (plus tolérant que le dispatch : on veut juste reconnaître le titre).
 PREVIEW_THRESHOLD = float(os.getenv("PREVIEW_THRESHOLD", "0.75"))
+
+# Rafraîchissement périodique de l'index de la bibliothèque Jellyfin (minutes).
+LIBRARY_REFRESH_MINUTES = int(os.getenv("LIBRARY_REFRESH_MINUTES", "10"))

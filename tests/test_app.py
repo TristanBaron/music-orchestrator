@@ -243,3 +243,139 @@ def test_youtube_embed_resolution(monkeypatch):
     monkeypatch.setattr(ytm, "_search_sync", lambda q, kind, lim: [
         {"id": "X1234567", "title": "Other", "artist": "Nobody", "duration": 10, "type": "track"}])
     assert ytm._embed_info("track", "qobuz", "1", "Creep", "Radiohead", 238) is None
+
+# ---------------- Déjà téléchargé ----------------
+def _jf(name, artists, album, album_id, secs, album_artist=None):
+    return {"Name": name, "Artists": artists, "Album": album, "AlbumId": album_id,
+            "AlbumArtist": album_artist or artists[0], "RunTimeTicks": secs * 10_000_000}
+
+
+def _lib_items():
+    return ([_jf(f"Track {i}", ["Radiohead"], "OK Computer", "al1", 200 + i) for i in range(12)]
+            + [_jf("Creep", ["Radiohead"], "Pablo Honey", "al2", 238)]
+            + [_jf("Get Lucky", ["Daft Punk", "Pharrell Williams"], "Random Access Memories", "al3", 369, "Daft Punk")])
+
+
+def _setup_library(monkeypatch, tmp_path, items=None, history=()):
+    from app import db, config, library
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    db.init()
+    for h in history:
+        db.save(h)
+    idx = library.build(items if items is not None else _lib_items())
+    monkeypatch.setitem(library._state, "index", idx)
+    return library
+
+
+def _res(**kw):
+    base = {"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead", "duration": 238}
+    return {**base, **kw}
+
+
+def test_library_track_detected_with_different_tags(monkeypatch, tmp_path):
+    lib = _setup_library(monkeypatch, tmp_path)
+    rs = [_res(title="Creep (Remastered)"), _res(id="2", title="Get Lucky", artist="Daft Punk", duration=369),
+          _res(id="3", title="Karma Police", duration=264), _res(id="4", title="Creep", artist="Radiohead Tribute Band")]
+    asyncio.run(lib.annotate(rs))
+    assert [bool(r.get("owned")) for r in rs] == [True, True, False, False]
+    assert rs[0]["owned"]["where"] == ["bibliothèque"] and rs[0]["owned"]["state"] == "complete"
+
+
+def test_history_exact_and_cross_source(monkeypatch, tmp_path):
+    hist = [{"id": "h1", "source": "qobuz", "type": "track", "title": "Paranoid Android", "artist": "Radiohead",
+             "status": "completed", "detail": "", "note": "", "created": 1.0, "item_source": "ytmusic",
+             "item_id": "YTID12345", "duration": 387},
+            {"id": "h2", "source": "ytmusic", "type": "track", "title": "Nope", "artist": "X",
+             "status": "failed", "detail": "", "note": "", "created": 2.0}]
+    lib = _setup_library(monkeypatch, tmp_path, items=[], history=hist)
+    exact = _res(source="ytmusic", id="YTID12345", title="Totally Different Title", artist="Whoever")
+    cross = _res(source="qobuz", id="999", title="Paranoid Android", artist="Radiohead", duration=387)
+    failed = _res(source="ytmusic", id="zzz", title="Nope", artist="X")
+    rs = [exact, cross, failed]
+    asyncio.run(lib.annotate(rs))
+    assert exact["owned"]["where"] == ["historique"] and cross["owned"]["where"] == ["historique"]
+    assert "owned" not in failed  # un échec ne compte pas comme téléchargé
+
+
+def test_album_complete_partial_present(monkeypatch, tmp_path):
+    from app import ytm
+    lib = _setup_library(monkeypatch, tmp_path)
+    full = _res(type="album", id="a1", title="OK Computer", tracks=12, duration=None)
+    part = _res(type="album", id="a2", title="OK Computer", tracks=20, duration=None)
+    yt = _res(source="ytmusic", type="album", id="MPREb_abcdef", title="OK Computer", duration=None)
+    other = _res(type="album", id="a4", title="Kid A", tracks=10, duration=None)
+
+    async def count(browse_id):
+        return 12
+    monkeypatch.setattr(ytm, "album_track_count", count)
+    rs = [full, part, yt, other]
+    asyncio.run(lib.annotate(rs))
+    assert full["owned"]["state"] == "complete"
+    assert part["owned"]["state"] == "partial" and (part["owned"]["have"], part["owned"]["total"]) == (12, 20)
+    assert yt["owned"]["state"] == "complete" and yt["owned"]["total"] == 12   # total demandé à YouTube Music
+    assert "owned" not in other
+    # Qobuz sans nombre de titres : présent, mais complétude inconnue
+    unknown = _res(type="album", id="a5", title="OK Computer", duration=None)
+    asyncio.run(lib.annotate([unknown]))
+    assert unknown["owned"]["state"] == "present"
+
+
+def test_db_migration_from_old_schema(tmp_path, monkeypatch):
+    import sqlite3
+    from app import db, config
+    con = sqlite3.connect(tmp_path / "history.db")
+    con.execute("CREATE TABLE history (id TEXT PRIMARY KEY, source TEXT, type TEXT, title TEXT, artist TEXT, "
+                "status TEXT, detail TEXT, note TEXT, created REAL)")
+    con.execute("INSERT INTO history VALUES ('old','qobuz','track','T','A','completed','','',1.0)")
+    con.commit(); con.close()
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    db.init()
+    rows = db.completed()
+    assert rows[0]["id"] == "old" and rows[0]["item_id"] is None
+    db.save({"id": "new", "source": "ytmusic", "type": "track", "title": "T2", "artist": "A", "status": "completed",
+             "detail": "", "note": "", "created": 2.0, "item_source": "ytmusic", "item_id": "X", "duration": 10})
+    assert [r["id"] for r in db.completed()] == ["new", "old"]
+    monkeypatch.setattr(db, "_conn", None)
+
+
+def test_jellyfin_index_paging(monkeypatch):
+    import httpx
+    from app import library, config
+    monkeypatch.setattr(config, "JELLYFIN_URL", "http://jf")
+    monkeypatch.setattr(config, "JELLYFIN_API_KEY", "k")
+    pages = []
+
+    def handler(request):
+        assert request.headers["X-Emby-Token"] == "k"
+        start = int(request.url.params["StartIndex"])
+        pages.append(start)
+        items = _lib_items()
+        # le faux serveur renvoie 8 morceaux par page : la lecture doit enchaîner les pages
+        return httpx.Response(200, json={"Items": items[start:start + 8], "TotalRecordCount": len(items)})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(library.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    asyncio.run(library.refresh())
+    st = library.status()
+    assert st["ready"] and st["tracks"] == 14 and st["albums"] == 3 and st["error"] is None
+
+
+def test_library_not_configured(monkeypatch):
+    from app import library, config
+    monkeypatch.setattr(config, "JELLYFIN_URL", "")
+    asyncio.run(library.refresh())
+    assert "non configuré" in library.status()["error"]
+
+
+def test_search_endpoint_adds_owned(monkeypatch, tmp_path):
+    lib = _setup_library(monkeypatch, tmp_path)
+
+    async def q(query, kind, lim):
+        return [{"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead", "duration": 238},
+                {"source": "qobuz", "type": "track", "id": "2", "title": "Karma Police", "artist": "Radiohead", "duration": 264}]
+
+    async def y(query, kind, lim):
+        return []
+    monkeypatch.setattr(main.qobuz, "search", q)
+    monkeypatch.setattr(main.ytm, "search", y)
+    r = TestClient(main.app).get("/api/search", params={"q": "radiohead"}).json()["results"]
+    assert r[0]["owned"]["state"] == "complete" and "owned" not in r[1]

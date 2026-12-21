@@ -39,7 +39,8 @@ def _ratio(a: str, b: str) -> float:
 _SPLIT = re.compile(r"\s*(?:,|&|/|;|\band\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b)\s*", re.I)
 
 
-def _names(artists: str) -> set[str]:
+def names(artists: str) -> set[str]:
+    """Noms d'artistes normalisés d'une liste « A, B & C »."""
     return {n for n in (normalize(p) for p in _SPLIT.split(artists or "")) if n}
 
 
@@ -48,7 +49,7 @@ def artist_score(a: str, b: str) -> float:
     if not na or not nb:
         return 0.0
     # Même liste d'artistes, ou au moins un artiste en commun (« Daft Punk » / « Daft Punk, Pharrell »).
-    if na == nb or _names(a) & _names(b):
+    if na == nb or names(a) & names(b):
         return 1.0
     ta, tb = set(na.split()), set(nb.split())
     return max(_ratio(na, nb), len(ta & tb) / max(len(ta), len(tb)))

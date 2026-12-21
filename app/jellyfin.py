@@ -3,7 +3,7 @@ import logging
 
 import httpx
 
-from . import config
+from . import config, library
 
 log = logging.getLogger("jellyfin")
 _pending = False
@@ -19,6 +19,7 @@ async def _refresh_later():
                              headers={"X-Emby-Token": config.JELLYFIN_API_KEY})
             r.raise_for_status()
         log.info("Scan Jellyfin déclenché")
+        library.schedule_refresh(60)  # laisse à Jellyfin le temps de scanner avant de relire son index
     except Exception as e:  # ne doit jamais casser un job
         log.warning("Scan Jellyfin impossible : %s", e)
 

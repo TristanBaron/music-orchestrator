@@ -57,7 +57,8 @@ for it in (data.get(kind + "s", {}) or {}).get("items", []):
         cover = pick(it, "image", "large") or pick(it, "image", "small")
         year = (it.get("release_date_original") or "")[:4]
     out.append({"id": str(it["id"]), "title": title, "artist": artist, "album": album,
-                "cover": cover, "year": year, "duration": it.get("duration")})
+                "cover": cover, "year": year, "duration": it.get("duration"),
+                "tracks": it.get("tracks_count") if kind == "album" else None})
 sys.stdout.write("@@JSON@@" + json.dumps(out))
 '''
 

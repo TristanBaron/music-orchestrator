@@ -9,12 +9,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, deezer, jobs, matching, qobuz, ytm
+from . import config, db, deezer, jobs, library, matching, qobuz, ytm
 
 @asynccontextmanager
 async def lifespan(_app):
     db.init()
+    task = asyncio.create_task(library.loop())  # index de la bibliothèque Jellyfin, rafraîchi périodiquement
     yield
+    task.cancel()
 
 
 app = FastAPI(title="Music orchestrator", lifespan=lifespan)
@@ -48,7 +50,19 @@ async def search(q: str, type: Literal["track", "album"] = "track"):
         # Doublon d'un résultat Qobuz : on le signale, c'est la page qui le masque ou l'affiche.
         y["duplicate"] = best >= config.MATCH_THRESHOLD
         results.append(y)
+    await library.annotate(results)
     return {"results": results, "errors": errors}
+
+
+@app.get("/api/library/status")
+async def library_status():
+    return library.status()
+
+
+@app.post("/api/library/refresh", status_code=202)
+async def library_refresh():
+    asyncio.get_running_loop().create_task(library.refresh())
+    return {"started": True}
 
 
 class DownloadReq(BaseModel):

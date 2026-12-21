@@ -85,3 +85,15 @@ def _embed_info(kind: str, source: str, item_id: str, title: str, artist: str, d
 
 async def resolve_embed(kind: str, source: str, item_id: str, title: str, artist: str, duration=None):
     return await asyncio.to_thread(_embed_info, kind, source, item_id, title, artist, duration)
+
+_album_counts: dict[str, int] = {}
+
+
+def _album_track_count_sync(browse_id: str) -> int:
+    if browse_id not in _album_counts:
+        _album_counts[browse_id] = len(_get().get_album(browse_id).get("tracks") or [])
+    return _album_counts[browse_id]
+
+
+async def album_track_count(browse_id: str) -> int:
+    return await asyncio.to_thread(_album_track_count_sync, browse_id)

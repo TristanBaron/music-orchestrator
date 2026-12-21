@@ -22,6 +22,9 @@ def _new(req: dict) -> dict:
         "progress": None,
         "detail": "",
         "note": "",
+        "item_source": req["source"],   # résultat d'origine (une demande YouTube peut être redirigée vers Qobuz)
+        "item_id": req["id"],
+        "duration": req.get("duration"),
         "created": time.time(),
     }
     JOBS[job["id"]] = job

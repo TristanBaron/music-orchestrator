@@ -29,6 +29,8 @@
   .err { color:var(--err); font-size:13px; padding:4px; }
   progress { width:100%; height:4px; }
   .badge { line-height:1.4; }
+  .badge.own { color:var(--ok); } .badge.part { color:var(--accent); }
+  button.warn { border-color:#ffb020; color:#ffb020; }
   .item .sub { display:flex; align-items:center; gap:6px; overflow:visible; white-space:normal; }
   .item .sub .txt { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .item { border-bottom:1px solid var(--line); }
@@ -47,6 +49,7 @@
     main { padding:14px 12px 60px; }
     .item .row { flex-wrap:wrap; }
     .item .meta { flex:1 1 0; }
+    .item .sub { flex-wrap:wrap; }
     .item .sub .txt { white-space:normal; }
     .side { flex:1 1 100%; }
     .side button { flex:1 1 0; min-height:44px; padding:10px 6px; }
@@ -76,6 +79,13 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 let current = [], visible = [];
 
 function cover(r) { return r.cover ? `<img src="${esc(r.cover)}" loading="lazy" alt="">` : '<div class="ph"></div>'; }
+function ownedBadge(r) {
+  const o = r.owned; if (!o) return '';
+  const label = o.state === 'partial' ? `Partiel · ${o.have}${o.total ? '/' + o.total : ''} titres`
+              : o.state === 'present' ? `Présent · ${o.have} titres` : '✓ Déjà téléchargé';
+  return `<span class="badge ${o.state === 'partial' ? 'part' : 'own'}" title="${esc(o.where.join(' + '))}">${label}</span>`;
+}
+const isOwned = r => r.owned && (r.owned.state === 'complete' || r.owned.state === 'present');
 function dur(s) { return s ? `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}` : ''; }
 
 $('#f').addEventListener('submit', async e => {
@@ -102,12 +112,12 @@ function render() {
       <div class="row">${cover(r)}
         <div class="meta">
           <div class="title">${esc(r.title)}</div>
-          <div class="sub"><span class="badge ${r.source}">${r.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'}</span><span class="txt">${esc(r.artist)}${r.album && r.type==='track' ? ' · ' + esc(r.album) : ''}${r.year ? ' · ' + esc(r.year) : ''}${r.duration ? ' · ' + dur(r.duration) : ''}</span></div>
+          <div class="sub"><span class="badge ${r.source}">${r.source === 'qobuz' ? 'Qobuz' : 'YouTube Music'}</span>${ownedBadge(r)}<span class="txt">${esc(r.artist)}${r.album && r.type==='track' ? ' · ' + esc(r.album) : ''}${r.year ? ' · ' + esc(r.year) : ''}${r.duration ? ' · ' + dur(r.duration) : ''}</span></div>
         </div>
         <div class="side">
           <button class="ghost" data-act="deezer" data-i="${i}" title="Écouter un extrait de 30 s (Deezer)">▶ Deezer</button>
           <button class="ghost" data-act="youtube" data-i="${i}" title="Écouter sur YouTube">▶ YouTube</button>
-          <button data-act="dl" data-i="${i}">Télécharger</button>
+          <button data-act="dl" data-i="${i}">${isOwned(r) ? 'Re-télécharger' : 'Télécharger'}</button>
         </div>
       </div>
       <div class="panel" hidden></div>
@@ -122,6 +132,14 @@ $('#results').addEventListener('click', e => {
 });
 
 async function download(b, r) {
+  if (isOwned(r) && b.dataset.armed !== '1') {  // déjà présent : second clic nécessaire pour confirmer
+    b.dataset.armed = '1'; b.textContent = 'Confirmer ?'; b.classList.add('warn');
+    setTimeout(() => {
+      if (b.dataset.armed === '1' && !b.disabled) { b.dataset.armed = ''; b.textContent = 'Re-télécharger'; b.classList.remove('warn'); }
+    }, 4000);
+    return;
+  }
+  b.dataset.armed = ''; b.classList.remove('warn');
   b.disabled = true; b.textContent = 'Demandé';
   try {
     const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
