@@ -16,7 +16,7 @@ async def _refresh_later():
     try:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.post(f"{config.JELLYFIN_URL}/Library/Refresh",
-                             headers={"X-Emby-Token": config.JELLYFIN_API_KEY})
+                             headers=config.jellyfin_headers())
             r.raise_for_status()
         log.info("Scan Jellyfin déclenché")
         library.schedule_refresh(60)  # laisse à Jellyfin le temps de scanner avant de relire son index

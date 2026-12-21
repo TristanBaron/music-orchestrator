@@ -346,7 +346,7 @@ def test_jellyfin_index_paging(monkeypatch):
     pages = []
 
     def handler(request):
-        assert request.headers["X-Emby-Token"] == "k"
+        assert request.headers["Authorization"] == 'MediaBrowser Token="k"' and request.headers["X-Emby-Token"] == "k"
         start = int(request.url.params["StartIndex"])
         pages.append(start)
         items = _lib_items()

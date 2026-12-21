@@ -57,7 +57,7 @@ def build(items: list[dict]) -> Index:
 async def _fetch_all() -> list[dict]:
     items, start = [], 0
     async with httpx.AsyncClient(base_url=config.JELLYFIN_URL, timeout=60,
-                                 headers={"X-Emby-Token": config.JELLYFIN_API_KEY}) as c:
+                                 headers=config.jellyfin_headers()) as c:
         while True:
             r = await c.get("/Items", params={
                 "IncludeItemTypes": "Audio", "Recursive": "true", "StartIndex": start, "Limit": 5000,

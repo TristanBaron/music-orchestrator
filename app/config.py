@@ -22,3 +22,8 @@ PREVIEW_THRESHOLD = float(os.getenv("PREVIEW_THRESHOLD", "0.75"))
 
 # Rafraîchissement périodique de l'index de la bibliothèque Jellyfin (minutes).
 LIBRARY_REFRESH_MINUTES = int(os.getenv("LIBRARY_REFRESH_MINUTES", "10"))
+
+
+def jellyfin_headers() -> dict:
+    """Authorization est la méthode actuelle ; X-Emby-Token reste envoyé pour les anciennes versions."""
+    return {"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"', "X-Emby-Token": JELLYFIN_API_KEY}
