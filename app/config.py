@@ -24,6 +24,12 @@ PREVIEW_THRESHOLD = float(os.getenv("PREVIEW_THRESHOLD", "0.75"))
 LIBRARY_REFRESH_MINUTES = int(os.getenv("LIBRARY_REFRESH_MINUTES", "10"))
 
 
+# --- Playlists (.m3u) ---
+# Dossier musique monté dans l'orchestrateur (le même que celui de qobuz-dl / yubal). Vide = fonction désactivée.
+MUSIC_DIR = os.getenv("MUSIC_DIR", "").rstrip("/")
+# Sous-dossier des playlists, DANS MUSIC_DIR (les chemins du .m3u sont relatifs à lui).
+PLAYLISTS_SUBDIR = os.getenv("PLAYLISTS_SUBDIR", "_Playlists")
+
 # --- Comptes utilisateurs (connexion avec les identifiants Jellyfin) ---
 # Activé automatiquement si JELLYFIN_URL est renseigné ; AUTH_ENABLED=false pour le désactiver (accès libre).
 AUTH_ENABLED = bool(JELLYFIN_URL) and os.getenv("AUTH_ENABLED", "true").strip().lower() not in ("false", "0", "no")

@@ -5,7 +5,7 @@ import uuid
 
 import httpx
 
-from . import config, db, jellyfin, matching, qobuz, ytm
+from . import config, db, jellyfin, matching, playlists, qobuz, ytm
 
 JOBS: dict[str, dict] = {}
 _locks: dict[str, asyncio.Lock] = {}  # un seul qobuz-dl à la fois PAR compte Qobuz (rate limit + base de suivi)
@@ -32,6 +32,8 @@ def _new(req: dict, user: dict) -> dict:
         "created": time.time(),
         "user_id": user["id"],
         "user_name": user["name"],
+        "playlist": (req.get("playlist") or {}).get("name"),       # nom affiché dans l'historique
+        "playlist_file": (req.get("playlist") or {}).get("id"),     # fichier .m3u à compléter (déjà validé)
     }
     JOBS[job["id"]] = job
     db.save(job)
@@ -51,6 +53,12 @@ async def _guard(job: dict, coro):
         await coro
     except Exception as e:
         job.update(status="failed", detail=str(e)[:400])
+    if job["status"] == "completed" and job.get("playlist_file"):
+        try:  # marge de 3 s : horloge / horodatage des fichiers
+            note = await asyncio.to_thread(playlists.add_after_download, job["playlist_file"], job, job["created"] - 3)
+        except Exception as e:  # la playlist ne doit jamais faire échouer un téléchargement réussi
+            note = f"Playlist : échec ({str(e)[:80]})"
+        job["note"] = f"{job['note']} · {note}" if job["note"] else note
     db.save(job)
     if job["status"] == "completed":
         jellyfin.schedule_refresh()

@@ -97,6 +97,10 @@
     <select id="type"><option value="track">Titres</option><option value="album">Albums</option></select>
     <button class="primary">Chercher</button>
   </form>
+  <div class="opts" id="plbar" hidden>
+    <label>Ajouter les téléchargements à la playlist :
+      <select id="pl" style="padding:6px 10px;min-height:0;font-size:14px;max-width:100%"></select></label>
+  </div>
   <div class="opts"><label><input type="checkbox" id="dups"> Afficher aussi les versions YouTube déjà disponibles sur Qobuz</label></div>
   <div id="errs"></div>
   <div id="results"></div>
@@ -129,6 +133,17 @@
       <button type="button" id="acc-close">Fermer</button>
       <button class="primary" id="acc-save" type="submit">Vérifier et enregistrer</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="d-pl">
+  <h3>Nouvelle playlist</h3>
+  <form id="pl-f" method="dialog">
+    <input type="text" id="pl-name" placeholder="Nom de la playlist" autocomplete="off" required>
+    <label id="pl-shared-wrap" class="help" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="pl-shared"> Partagée (tout le monde peut la compléter)</label>
+    <div class="help" style="margin-top:6px">Un fichier .m3u est créé dans le dossier des playlists ; Jellyfin et Navidrome la voient après leur prochain scan.</div>
+    <div id="pl-err" class="err"></div>
+    <div class="actions"><button type="button" id="pl-cancel">Annuler</button><button class="primary" type="submit">Créer</button></div>
   </form>
 </dialog>
 
@@ -215,10 +230,13 @@ async function download(b, r) {
   b.disabled = true; b.textContent = 'Demandé';
   try {
     const res = await fetch('api/download', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist, duration:r.duration }) });
-    if (!res.ok) throw new Error(res.status);
+      body: JSON.stringify({ source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist, duration:r.duration, playlist: $('#pl').value || null }) });
+    if (!res.ok) {
+      let m = res.status; try { m = (await res.json()).detail || m; } catch (_) {}
+      throw new Error(m);
+    }
     loadJobs();
-  } catch (err) { b.disabled = false; b.textContent = 'Réessayer'; }
+  } catch (err) { b.disabled = false; b.textContent = 'Réessayer'; b.title = err.message; $('#errs').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 
 // ---- Aperçus : un seul lecteur à la fois (Deezer = extrait 30 s, YouTube = lecteur intégré)
@@ -276,7 +294,7 @@ const fmtDate = t => new Date(t * 1000).toLocaleString('fr-FR', { dateStyle:'sho
 function jobRow(j, withDate) {
   return `<div class="row"><div class="meta">
     <div class="title">${esc(j.title || j.id)}</div>
-    <div class="sub">${esc(j.artist)} · ${srcName(j)}${withDate ? ' · ' + fmtDate(j.created) : ''}${me && me.is_admin && me.auth_enabled && j.user_name ? ' · 👤 ' + esc(j.user_name) : ''} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
+    <div class="sub">${esc(j.artist)} · ${srcName(j)}${withDate ? ' · ' + fmtDate(j.created) : ''}${me && me.is_admin && me.auth_enabled && j.user_name ? ' · 👤 ' + esc(j.user_name) : ''}${j.playlist ? ' · 🎵 ' + esc(j.playlist) : ''} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
     ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
   </div></div>`;
 }
@@ -301,7 +319,7 @@ async function loadJobs() {
     active = ids;
     $('#active-wrap').hidden = !running.length;
     $('#jobs').innerHTML = running.map(j => jobRow(j, false)).join('');
-    if (someFinished) loadHistory();
+    if (someFinished) { loadHistory(); loadPlaylists(); }
   } catch (_) {}
 }
 
@@ -319,6 +337,7 @@ function showApp() {
   const q = me.qobuz.mode;
   $('#who').title = q === 'own' ? 'Qobuz : ta clé' : q === 'shared' ? 'Qobuz : clé commune' : 'Qobuz : aucune clé';
   history = []; active = new Set(); $('#results').innerHTML = ''; $('#errs').innerHTML = '';
+  $('#plbar').hidden = !me.playlists; if (me.playlists) loadPlaylists();
   loadHistory(); loadJobs();
   clearInterval(timer); timer = setInterval(loadJobs, 3000);
 }
@@ -373,6 +392,38 @@ $('#adm-list').addEventListener('change', async e => {
   const r = await _fetch('api/admin/users/' + encodeURIComponent(c.dataset.id), { method:'PUT',
     headers:{'Content-Type':'application/json'}, body: JSON.stringify({ use_shared: c.checked }) });
   if (!r.ok) { c.checked = !c.checked; }
+});
+
+// ---- Playlists : une « playlist active » mémorisée, utilisée par tous les téléchargements suivants
+const store = { get() { try { return localStorage.getItem('orch_pl') || ''; } catch (_) { return ''; } },
+                set(v) { try { localStorage.setItem('orch_pl', v); } catch (_) {} } };
+let plPrev = '';
+async function loadPlaylists(select) {
+  if (!me || !me.playlists) return;
+  let list = [];
+  try { const r = await _fetch('api/playlists'); if (r.ok) list = await r.json(); } catch (_) {}
+  const want = select ?? ($('#pl').value || store.get());
+  const label = p => `${p.name}${p.shared ? '' : ' (perso)'}${p.owner && !p.mine ? ' · ' + p.owner : ''} · ${p.tracks}`;
+  $('#pl').innerHTML = '<option value="">Aucune</option>' + list.map(p => `<option value="${esc(p.id)}">${esc(label(p))}</option>`).join('')
+    + '<option value="__new__">+ Nouvelle playlist…</option>';
+  $('#pl').value = list.some(p => p.id === want) ? want : '';
+  store.set($('#pl').value); plPrev = $('#pl').value;
+}
+$('#pl').addEventListener('change', () => {
+  if ($('#pl').value === '__new__') {
+    $('#pl-name').value = ''; $('#pl-err').textContent = ''; $('#pl-shared').checked = false;
+    $('#pl-shared-wrap').hidden = !me.auth_enabled; $('#d-pl').showModal(); $('#pl-name').focus();
+  } else { plPrev = $('#pl').value; store.set(plPrev); }
+});
+$('#pl-cancel').addEventListener('click', () => { $('#d-pl').close(); $('#pl').value = plPrev; });
+$('#d-pl').addEventListener('cancel', () => { $('#pl').value = plPrev; });
+$('#pl-f').addEventListener('submit', async e => {
+  e.preventDefault(); $('#pl-err').textContent = '';
+  const r = await _fetch('api/playlists', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ name: $('#pl-name').value, shared: $('#pl-shared').checked }) });
+  let d = {}; try { d = await r.json(); } catch (_) {}
+  if (!r.ok) { $('#pl-err').textContent = d.detail || r.status; return; }
+  $('#d-pl').close(); await loadPlaylists(d.id);
 });
 
 boot();

@@ -31,3 +31,13 @@ Dès que `JELLYFIN_URL` est défini, la page demande une connexion avec un compt
 - Sans clé ni autorisation : recherche et téléchargement YouTube Music (yubal) uniquement.
 - Bibliothèque commune ; historique par utilisateur (l'admin voit tout). yubal et ses cookies restent globaux.
 - Pour que le cookie de session fonctionne dans l'iframe Jellyfin : servir l'orchestrateur en HTTPS sur un sous-domaine du même site, ex. `musique.exemple.fr`.
+
+
+## Playlists (.m3u)
+
+Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un sélecteur « playlist active » apparaît : chaque téléchargement terminé (Qobuz ou yubal) est ajouté au `.m3u` choisi, créé au besoin depuis la page.
+
+- Fichiers dans `MUSIC_DIR/_Playlists`, chemins **relatifs** (`../Artiste/Album/01.flac`), lisibles par Jellyfin et Navidrome.
+- Perso : `alice - Road trip.m3u` (alice et les admins) ; partagée : `Road trip.m3u` (tous). Un `.m3u` déjà présent est traité comme partagé.
+- Les nouveaux fichiers sont repérés par date puis filtrés par leurs tags (mutagen) : un autre téléchargement simultané n'est pas ajouté.
+- Un titre déjà présent (qobuz-dl l'ignore) n'est pas ajouté : aucun nouveau fichier n'apparaît.

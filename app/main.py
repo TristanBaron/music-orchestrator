@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, deezer, jobs, library, matching, qobuz, ytm
+from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, ytm
 
 
 @asynccontextmanager
@@ -44,6 +44,7 @@ def _me(user: dict) -> dict:
         "id": user["id"],
         "name": user["name"],
         "is_admin": bool(user["is_admin"]),
+        "playlists": playlists.enabled(),
         "qobuz": {
             "mode": None if access is None else ("own" if access["key"] != "shared" else "shared"),
             "own_email": user.get("qobuz_email") if user.get("qobuz_token") else None,
@@ -185,6 +186,7 @@ class DownloadReq(BaseModel):
     title: str = ""
     artist: str = ""
     duration: int | None = None
+    playlist: str | None = None   # id (nom de fichier .m3u) d'une playlist de GET /api/playlists
 
 
 @app.post("/api/download", status_code=202)
@@ -192,7 +194,40 @@ async def download(req: DownloadReq, user: dict = Depends(auth.current_user)):
     access = auth.qobuz_access(user)
     if req.source == "qobuz" and access is None:
         raise HTTPException(403, "Pas de clé Qobuz : ajoute la tienne dans « Mon compte »")
-    return jobs.submit(req.model_dump(), user, access)
+    data = req.model_dump()
+    data["playlist"] = None
+    if req.playlist:
+        if not playlists.enabled():
+            raise HTTPException(400, "Playlists désactivées (MUSIC_DIR non défini)")
+        pl = await asyncio.to_thread(playlists.resolve, user, req.playlist)
+        if not pl:
+            raise HTTPException(404, "Playlist introuvable ou non autorisée")
+        data["playlist"] = pl
+    return jobs.submit(data, user, access)
+
+
+class PlaylistReq(BaseModel):
+    name: str
+    shared: bool = False
+
+
+@app.get("/api/playlists")
+async def list_playlists(user: dict = Depends(auth.current_user)):
+    if not playlists.enabled():
+        return []
+    return await asyncio.to_thread(playlists.list_for, user)
+
+
+@app.post("/api/playlists", status_code=201)
+async def create_playlist(req: PlaylistReq, user: dict = Depends(auth.current_user)):
+    if not playlists.enabled():
+        raise HTTPException(400, "Playlists désactivées (MUSIC_DIR non défini)")
+    try:
+        return await asyncio.to_thread(playlists.create, req.name, req.shared, user)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileExistsError as e:
+        raise HTTPException(409, str(e))
 
 
 @app.get("/api/jobs")

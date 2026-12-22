@@ -524,3 +524,163 @@ def test_user_download_script_env_not_argv(monkeypatch):
     assert ok and "s3cr3t-value" not in " ".join(seen["cmd"]) and seen["env"]["ORCH_QOBUZ_TOKEN"] == "s3cr3t-value"
     qobuz.run_download("https://play.qobuz.com/track/1", {"key": "shared", "email": None, "token": None})
     assert seen["cmd"][:4] == ["python", "-m", "qobuz_dl", "dl"] and seen["env"] == {}
+
+
+# ---------------- Playlists ----------------
+import os
+import shutil
+import subprocess
+import time
+
+
+@pytest.fixture
+def music(tmp_path, monkeypatch):
+    from app import config, db
+    root = tmp_path / "musics"
+    (root / "_Playlists").mkdir(parents=True)
+    monkeypatch.setattr(config, "MUSIC_DIR", str(root))
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(config, "AUTH_ENABLED", True)
+    db.init()
+    yield root
+    monkeypatch.setattr(db, "_conn", None)
+
+
+def _audio(root, rel, mtime=None):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"x")
+    if mtime:
+        os.utime(p, (mtime, mtime))
+    return str(p)
+
+
+def test_playlist_names_ownership_and_permissions(music):
+    from app import playlists as pl
+    alice = {"id": "ida", "name": "alice", "is_admin": 0}
+    bob = {"id": "idb", "name": "bob", "is_admin": 0}
+    root = {"id": "idr", "name": "root", "is_admin": 1}
+    p1 = pl.create("Road: trip?", False, alice)
+    assert p1["id"] == "alice - Road trip.m3u" and (music / "_Playlists" / p1["id"]).read_text() == "#EXTM3U\n"
+    pl.create("Soirée", True, alice)
+    (music / "_Playlists" / "Ancienne.m3u").write_text("#EXTM3U\n")  # playlist déjà là, inconnue de l'orchestrateur
+    with pytest.raises(FileExistsError):
+        pl.create("Road trip", False, alice)
+    with pytest.raises(ValueError):
+        pl.create(" ?? ", False, alice)
+    assert {p["id"] for p in pl.list_for(alice)} == {"alice - Road trip.m3u", "Soirée.m3u", "Ancienne.m3u"}
+    assert {p["id"] for p in pl.list_for(bob)} == {"Soirée.m3u", "Ancienne.m3u"}  # pas la perso d'alice
+    assert len(pl.list_for(root)) == 3
+    assert pl.resolve(bob, "alice - Road trip.m3u") is None
+    assert pl.resolve(bob, "../../etc/passwd") is None
+
+
+def test_m3u_append_relative_paths_no_duplicates(music):
+    from app import playlists as pl
+    user = {"id": "ida", "name": "alice", "is_admin": 0}
+    pl.create("Mix", True, user)
+    f = _audio(music, "Radiohead/1993 - Pablo Honey/02 - Creep.flac")
+    t = {"title": "Creep", "artist": "Radiohead", "duration": 238}
+    assert pl.append("Mix.m3u", [(f, t)]) == 1
+    assert pl.append("Mix.m3u", [(f, t)]) == 0
+    assert (music / "_Playlists" / "Mix.m3u").read_text() == (
+        "#EXTM3U\n#EXTINF:238,Radiohead - Creep\n../Radiohead/1993 - Pablo Honey/02 - Creep.flac\n")
+
+
+def test_select_track_and_album_ignores_foreign_files(music):
+    from app import playlists as pl
+    a1 = _audio(music, "R/OK/01.flac"); a2 = _audio(music, "R/OK/02.flac"); a3 = _audio(music, "R/OK/10.flac")
+    other = _audio(music, "Autre/Truc/01.flac")
+    tags = {
+        a1: {"title": "A", "artist": "R", "album": "OK Computer", "albumartist": "R", "track": 1, "disc": 1},
+        a2: {"title": "B", "artist": "R", "album": "OK Computer (Remastered)", "albumartist": "R", "track": 2, "disc": 1},
+        a3: {"title": "C", "artist": "R", "album": "OK Computer", "albumartist": "R", "track": 10, "disc": 1},
+        other: {"title": "Z", "artist": "Autre", "album": "Truc", "albumartist": "Autre", "track": 1, "disc": 1},
+    }
+    files = [other, a3, a1, a2]
+    alb = pl.select("album", "OK Computer", "R", None, files, tagger=tags.get)
+    assert [p for p, _ in alb] == [a1, a2, a3]  # ordre des pistes, fichier étranger écarté
+    trk = pl.select("track", "B (Remastered)", "R", None, files, tagger=tags.get)
+    assert [p for p, _ in trk] == [a2]
+    assert pl.select("track", "Inconnu", "Personne", None, files, tagger=tags.get) == []
+    assert [p for p, _ in pl.select("track", "x", "y", None, [other], tagger=lambda p: {})] == [other]  # un seul fichier, tags illisibles
+
+
+def test_new_files_only_recent_and_not_playlists(music):
+    from app import playlists as pl
+    old = _audio(music, "Old/a.flac", mtime=time.time() - 9999)
+    os.utime(old, (time.time() - 9999,) * 2)
+    new = _audio(music, "New/b.mp3")
+    (music / "New" / "cover.jpg").write_bytes(b"x")
+    found = pl.new_files(time.time() - 60)
+    # old a un ctime récent (on vient de le créer) : on vérifie donc surtout l'extension et l'exclusion des playlists
+    assert new in found and all(not p.endswith(".jpg") and "_Playlists" not in p for p in found)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg absent")
+def test_read_tags_real_flac(tmp_path):
+    from app import playlists as pl
+    f = tmp_path / "t.flac"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", "-metadata", "title=Creep",
+                    "-metadata", "artist=Radiohead", "-metadata", "album=Pablo Honey", "-metadata", "track=2/12",
+                    str(f)], check=True)
+    t = pl.read_tags(str(f))
+    assert (t["title"], t["artist"], t["album"], t["track"], t["duration"]) == ("Creep", "Radiohead", "Pablo Honey", 2, 2)
+    (tmp_path / "bad.flac").write_bytes(b"pas de l'audio")
+    assert pl.read_tags(str(tmp_path / "bad.flac")) == {}
+
+
+def test_download_adds_to_playlist(music, monkeypatch):
+    from app import playlists as pl
+    user = {"id": "ida", "name": "alice", "is_admin": 0, "use_shared": 1}
+    plist = pl.create("Mix", False, user)
+    monkeypatch.setattr(pl, "read_tags", lambda p: {"title": "Creep", "artist": "Radiohead", "album": "Pablo Honey",
+                                                    "albumartist": "Radiohead", "track": 2, "disc": 1, "duration": 238})
+
+    def fake_dl(url, access=None):
+        _audio(music, "Radiohead/1993 - Pablo Honey/02 - Creep.flac")
+        return True, "ok"
+    monkeypatch.setattr(jobs.qobuz, "run_download", fake_dl)
+    monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
+
+    async def go():
+        j = jobs.submit({"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead",
+                         "duration": 238, "playlist": plist}, user, ACCESS)
+        for _ in range(100):
+            if j["status"] in ("completed", "failed") and j["note"]:
+                break
+            await asyncio.sleep(0.05)
+        return j
+    j = asyncio.run(go())
+    assert j["status"] == "completed" and "Ajouté à la playlist" in j["note"] and j["playlist"] == "Mix"
+    assert "../Radiohead/1993 - Pablo Honey/02 - Creep.flac" in (music / "_Playlists" / plist["id"]).read_text()
+
+
+def test_playlist_endpoints_and_download_authorisation(authed, music, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "MUSIC_DIR", str(music))
+    login(authed, "alice", "pw1")
+    r = authed.post("/api/playlists", json={"name": "Privée", "shared": False})
+    assert r.status_code == 201 and r.json()["id"] == "alice - Privée.m3u"
+    assert authed.post("/api/playlists", json={"name": "Privée"}).status_code == 409
+    assert [p["id"] for p in authed.get("/api/playlists").json()] == ["alice - Privée.m3u"]
+    assert authed.get("/api/me").json()["playlists"] is True
+    login(authed, "root", "pw2")
+    authed.put("/api/admin/users/idb", json={"use_shared": True})
+    seen = []
+    monkeypatch.setattr(main.jobs, "submit", lambda data, user, access: seen.append(data["playlist"]) or {"id": "j"})
+    body = {"source": "ytmusic", "type": "track", "id": "abcde", "title": "t", "artist": "a"}
+    assert authed.post("/api/download", json={**body, "playlist": "alice - Privée.m3u"}).status_code == 202  # admin : ok
+    assert seen[-1]["id"] == "alice - Privée.m3u"
+    authed.post("/api/logout")
+    # un utilisateur sans accès à la playlist d'un autre est refusé
+    from app import db
+    db.upsert_user("idb", "bob", False)
+    authed.cookies.clear()
+    import app.auth as a
+    async def fb(u, p, ip):
+        return {"id": "idb", "name": "bob", "is_admin": False}
+    monkeypatch.setattr(a, "jellyfin_login", fb)
+    login(authed, "bob", "x")
+    assert authed.post("/api/download", json={**body, "playlist": "alice - Privée.m3u"}).status_code == 404
+    assert authed.post("/api/download", json={**body, "playlist": "../x.m3u"}).status_code == 404

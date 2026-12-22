@@ -8,9 +8,9 @@ from . import config
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 FIELDS = ("id", "source", "type", "title", "artist", "status", "detail", "note", "created",
-          "item_source", "item_id", "duration", "user_id", "user_name")
+          "item_source", "item_id", "duration", "user_id", "user_name", "playlist")
 _NEW_COLUMNS = (("item_source", "TEXT"), ("item_id", "TEXT"), ("duration", "REAL"),
-                ("user_id", "TEXT"), ("user_name", "TEXT"))
+                ("user_id", "TEXT"), ("user_name", "TEXT"), ("playlist", "TEXT"))
 
 
 def init() -> None:
@@ -31,6 +31,10 @@ def init() -> None:
         _conn.execute(
             "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, is_admin INTEGER DEFAULT 0, "
             "use_shared INTEGER DEFAULT 0, qobuz_email TEXT, qobuz_token TEXT, last_login REAL)"
+        )
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS playlists (filename TEXT PRIMARY KEY, name TEXT, owner_id TEXT, "
+            "owner_name TEXT, shared INTEGER DEFAULT 0)"
         )
         _conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, expires REAL)"
@@ -143,3 +147,13 @@ def delete_session(token_hash: str) -> None:
 def purge_sessions() -> None:
     import time
     _run("DELETE FROM sessions WHERE expires <= ?", (time.time(),))
+
+
+# ---------------------------------------------------------------- playlists (propriétaire des fichiers .m3u)
+def add_playlist(filename: str, name: str, owner_id: str, owner_name: str, shared: bool) -> None:
+    _run("INSERT OR REPLACE INTO playlists (filename, name, owner_id, owner_name, shared) VALUES (?, ?, ?, ?, ?)",
+         (filename, name, owner_id, owner_name, int(shared)))
+
+
+def get_playlist(filename: str) -> dict | None:
+    return _one("SELECT * FROM playlists WHERE filename = ?", (filename,))
