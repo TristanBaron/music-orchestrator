@@ -634,6 +634,7 @@ def test_download_adds_to_playlist(music, monkeypatch):
     from app import playlists as pl
     user = {"id": "ida", "name": "alice", "is_admin": 0, "use_shared": 1}
     plist = pl.create("Mix", False, user)
+    plist2 = pl.create("Soirée", True, user)
     monkeypatch.setattr(pl, "read_tags", lambda p: {"title": "Creep", "artist": "Radiohead", "album": "Pablo Honey",
                                                     "albumartist": "Radiohead", "track": 2, "disc": 1, "duration": 238})
 
@@ -645,15 +646,16 @@ def test_download_adds_to_playlist(music, monkeypatch):
 
     async def go():
         j = jobs.submit({"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead",
-                         "duration": 238, "playlist": plist}, user, ACCESS)
+                         "duration": 238, "playlists": [plist, plist2]}, user, ACCESS)
         for _ in range(100):
             if j["status"] in ("completed", "failed") and j["note"]:
                 break
             await asyncio.sleep(0.05)
         return j
     j = asyncio.run(go())
-    assert j["status"] == "completed" and "Ajouté à la playlist" in j["note"] and j["playlist"] == "Mix"
-    assert "../Radiohead/1993 - Pablo Honey/02 - Creep.flac" in (music / "_Playlists" / plist["id"]).read_text()
+    assert j["status"] == "completed" and "Ajouté aux playlists « Mix » (+1), « Soirée » (+1)" in j["note"] and j["playlist"] == "Mix, Soirée"
+    for pid in (plist["id"], plist2["id"]):  # le même titre dans les deux playlists
+        assert "../Radiohead/1993 - Pablo Honey/02 - Creep.flac" in (music / "_Playlists" / pid).read_text()
 
 
 def test_playlist_endpoints_and_download_authorisation(authed, music, monkeypatch):
@@ -668,10 +670,10 @@ def test_playlist_endpoints_and_download_authorisation(authed, music, monkeypatc
     login(authed, "root", "pw2")
     authed.put("/api/admin/users/idb", json={"use_shared": True})
     seen = []
-    monkeypatch.setattr(main.jobs, "submit", lambda data, user, access: seen.append(data["playlist"]) or {"id": "j"})
+    monkeypatch.setattr(main.jobs, "submit", lambda data, user, access: seen.append(data["playlists"]) or {"id": "j"})
     body = {"source": "ytmusic", "type": "track", "id": "abcde", "title": "t", "artist": "a"}
-    assert authed.post("/api/download", json={**body, "playlist": "alice - Privée.m3u"}).status_code == 202  # admin : ok
-    assert seen[-1]["id"] == "alice - Privée.m3u"
+    assert authed.post("/api/download", json={**body, "playlists": ["alice - Privée.m3u"]}).status_code == 202  # admin : ok
+    assert [p["id"] for p in seen[-1]] == ["alice - Privée.m3u"]
     authed.post("/api/logout")
     # un utilisateur sans accès à la playlist d'un autre est refusé
     from app import db
@@ -682,5 +684,5 @@ def test_playlist_endpoints_and_download_authorisation(authed, music, monkeypatc
         return {"id": "idb", "name": "bob", "is_admin": False}
     monkeypatch.setattr(a, "jellyfin_login", fb)
     login(authed, "bob", "x")
-    assert authed.post("/api/download", json={**body, "playlist": "alice - Privée.m3u"}).status_code == 404
-    assert authed.post("/api/download", json={**body, "playlist": "../x.m3u"}).status_code == 404
+    assert authed.post("/api/download", json={**body, "playlists": ["alice - Privée.m3u"]}).status_code == 404
+    assert authed.post("/api/download", json={**body, "playlists": ["../x.m3u"]}).status_code == 404

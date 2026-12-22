@@ -186,7 +186,7 @@ class DownloadReq(BaseModel):
     title: str = ""
     artist: str = ""
     duration: int | None = None
-    playlist: str | None = None   # id (nom de fichier .m3u) d'une playlist de GET /api/playlists
+    playlists: list[str] = []   # ids (noms de fichiers .m3u) de playlists de GET /api/playlists (10 max)
 
 
 @app.post("/api/download", status_code=202)
@@ -195,14 +195,15 @@ async def download(req: DownloadReq, user: dict = Depends(auth.current_user)):
     if req.source == "qobuz" and access is None:
         raise HTTPException(403, "Pas de clé Qobuz : ajoute la tienne dans « Mon compte »")
     data = req.model_dump()
-    data["playlist"] = None
-    if req.playlist:
+    data["playlists"] = []
+    if req.playlists:
         if not playlists.enabled():
             raise HTTPException(400, "Playlists désactivées (MUSIC_DIR non défini)")
-        pl = await asyncio.to_thread(playlists.resolve, user, req.playlist)
-        if not pl:
+        allowed = {p["id"]: p for p in await asyncio.to_thread(playlists.list_for, user)}
+        ids = list(dict.fromkeys(req.playlists))[:10]
+        if any(i not in allowed for i in ids):
             raise HTTPException(404, "Playlist introuvable ou non autorisée")
-        data["playlist"] = pl
+        data["playlists"] = [allowed[i] for i in ids]
     return jobs.submit(data, user, access)
 
 

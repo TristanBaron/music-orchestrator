@@ -200,12 +200,20 @@ def append(filename: str, entries: list[tuple[str, dict]]) -> int:
     return sum(1 for line in lines if not line.startswith("#"))
 
 
-def add_after_download(filename: str, job: dict, since: float) -> str:
-    """Appelé quand un téléchargement est terminé : retourne la note à afficher dans l'historique."""
+def add_after_download(filenames: list[str], job: dict, since: float) -> str:
+    """Appelé quand un téléchargement est terminé : ajoute les nouveaux fichiers à chaque playlist choisie
+    (repérage fait une seule fois). Retourne la note à afficher dans l'historique."""
     files = new_files(since)
     picked = select(job["type"], job.get("title", ""), job.get("artist", ""), job.get("duration"), files)
     if not picked:
-        return "Playlist : aucun nouveau fichier reconnu (déjà présent ?), rien ajouté"
-    n = append(filename, picked)
-    name = os.path.splitext(filename)[0]
-    return f"Ajouté à la playlist « {name} » ({n} titre{'s' if n > 1 else ''})" if n else f"Déjà dans la playlist « {name} »"
+        return "Playlists : aucun nouveau fichier reconnu (déjà présent ?), rien ajouté"
+    parts = []
+    for fn in filenames:
+        meta = db.get_playlist(fn)
+        name = meta["name"] if meta else os.path.splitext(fn)[0]
+        try:
+            n = append(fn, picked)
+            parts.append(f"« {name} » (+{n})" if n else f"« {name} » (déjà dedans)")
+        except OSError as e:
+            parts.append(f"« {name} » : échec ({str(e)[:50]})")
+    return ("Ajouté à " if len(filenames) == 1 else "Ajouté aux playlists ") + ", ".join(parts)

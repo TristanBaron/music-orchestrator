@@ -32,8 +32,8 @@ def _new(req: dict, user: dict) -> dict:
         "created": time.time(),
         "user_id": user["id"],
         "user_name": user["name"],
-        "playlist": (req.get("playlist") or {}).get("name"),       # nom affiché dans l'historique
-        "playlist_file": (req.get("playlist") or {}).get("id"),     # fichier .m3u à compléter (déjà validé)
+        "playlist": ", ".join(p["name"] for p in req.get("playlists") or []) or None,  # affiché dans l'historique
+        "playlist_files": [p["id"] for p in req.get("playlists") or []],             # .m3u à compléter (déjà validés)
     }
     JOBS[job["id"]] = job
     db.save(job)
@@ -53,9 +53,9 @@ async def _guard(job: dict, coro):
         await coro
     except Exception as e:
         job.update(status="failed", detail=str(e)[:400])
-    if job["status"] == "completed" and job.get("playlist_file"):
+    if job["status"] == "completed" and job.get("playlist_files"):
         try:  # marge de 3 s : horloge / horodatage des fichiers
-            note = await asyncio.to_thread(playlists.add_after_download, job["playlist_file"], job, job["created"] - 3)
+            note = await asyncio.to_thread(playlists.add_after_download, job["playlist_files"], job, job["created"] - 3)
         except Exception as e:  # la playlist ne doit jamais faire échouer un téléchargement réussi
             note = f"Playlist : échec ({str(e)[:80]})"
         job["note"] = f"{job['note']} · {note}" if job["note"] else note
