@@ -20,3 +20,14 @@ Quand un téléchargement se termine, un scan Jellyfin est déclenché (regroup�
 
 Réglage du matching : `MATCH_THRESHOLD` (0.85 par défaut). Plus bas = plus de titres envoyés à Qobuz.
 Tests : `pytest tests`.
+
+
+## Comptes utilisateurs
+
+Dès que `JELLYFIN_URL` est défini, la page demande une connexion avec un compte Jellyfin (le mot de passe n'est jamais stocké).
+
+- **Clé Qobuz personnelle** : « Mon compte Qobuz » (email + token récupéré sur play.qobuz.com). Vérifiée avant enregistrement, chiffrée en base (`SECRET_KEY`).
+- **Clé commune** : celle de ton conteneur qobuz-dl. L'admin coche, dans « Utilisateurs », qui peut l'utiliser ; la clé perso a la priorité.
+- Sans clé ni autorisation : recherche et téléchargement YouTube Music (yubal) uniquement.
+- Bibliothèque commune ; historique par utilisateur (l'admin voit tout). yubal et ses cookies restent globaux.
+- Pour que le cookie de session fonctionne dans l'iframe Jellyfin : servir l'orchestrateur en HTTPS sur un sous-domaine du même site, ex. `musique.exemple.fr`.

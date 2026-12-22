@@ -4,6 +4,10 @@ from fastapi.testclient import TestClient
 from app import main, jobs, matching
 
 
+USER = {"id": "u1", "name": "bob", "is_admin": 1, "use_shared": 1}
+ACCESS = {"key": "shared", "email": None, "token": None}
+
+
 def T(title, artist, dur=None, kind="track"):
     return {"title": title, "artist": artist, "duration": dur, "type": kind}
 
@@ -29,7 +33,7 @@ def test_duration_mismatch():
 
 
 def test_search_merges_and_dedupes(monkeypatch):
-    async def q(query, kind, lim):
+    async def q(query, kind, lim, access=None):
         return [{"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead", "duration": 238}]
 
     async def y(query, kind, lim):
@@ -47,7 +51,7 @@ def test_search_merges_and_dedupes(monkeypatch):
 
 
 def test_one_source_down(monkeypatch):
-    async def q(*a):
+    async def q(*a, **k):
         raise RuntimeError("boom")
 
     async def y(*a):
@@ -60,12 +64,12 @@ def test_one_source_down(monkeypatch):
 
 def test_download_dispatch(monkeypatch):
     calls = []
-    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url: (calls.append(url) or (True, "ok")))
+    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url, access=None: (calls.append(url) or (True, "ok")))
     refreshed = []
     monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: refreshed.append(1))
 
     async def go():
-        j = jobs.submit({"source": "qobuz", "type": "album", "id": "42", "title": "t", "artist": "a"})
+        j = jobs.submit({"source": "qobuz", "type": "album", "id": "42", "title": "t", "artist": "a"}, USER, ACCESS)
         for _ in range(50):
             if j["status"] in ("completed", "failed"):
                 break
@@ -74,16 +78,17 @@ def test_download_dispatch(monkeypatch):
     j = asyncio.run(go())
     assert j["status"] == "completed" and calls == ["https://play.qobuz.com/album/42"] and refreshed
 
+
 def test_ytmusic_item_redirected_to_qobuz(monkeypatch):
-    async def qs(query, kind, lim):
+    async def qs(query, kind, lim, access=None):
         return [{"source": "qobuz", "type": "track", "id": "77", "title": "15 Step", "artist": "Radiohead", "duration": 238}]
     monkeypatch.setattr(jobs.qobuz, "search", qs)
     calls = []
-    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url: (calls.append(url) or (True, "ok")))
+    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url, access=None: (calls.append(url) or (True, "ok")))
     monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
 
     async def go():
-        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt1", "title": "15 Step", "artist": "Radiohead", "duration": 237})
+        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt1", "title": "15 Step", "artist": "Radiohead", "duration": 237}, USER, ACCESS)
         for _ in range(50):
             if j["status"] in ("completed", "failed"):
                 break
@@ -94,7 +99,7 @@ def test_ytmusic_item_redirected_to_qobuz(monkeypatch):
 
 
 def test_ytmusic_item_falls_back_to_yubal(monkeypatch):
-    async def qs(query, kind, lim):
+    async def qs(query, kind, lim, access=None):
         return [{"source": "qobuz", "type": "track", "id": "1", "title": "Other", "artist": "Nobody", "duration": 100}]
     monkeypatch.setattr(jobs.qobuz, "search", qs)
     used = []
@@ -105,11 +110,12 @@ def test_ytmusic_item_falls_back_to_yubal(monkeypatch):
     monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
 
     async def go():
-        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt2", "title": "Bootleg Mix", "artist": "DJ X"})
+        j = jobs.submit({"source": "ytmusic", "type": "track", "id": "yt2", "title": "Bootleg Mix", "artist": "DJ X"}, USER, ACCESS)
         await asyncio.sleep(0.3)
         return j
     j = asyncio.run(go())
     assert used == ["yt2"] and j["source"] == "ytmusic"
+
 
 def test_history_persists_and_marks_interrupted(tmp_path, monkeypatch):
     from app import db, config
@@ -135,15 +141,6 @@ def test_history_endpoint(tmp_path, monkeypatch):
         r = c.get("/api/history").json()
     assert [j["id"] for j in r] == ["x1"]
     monkeypatch.setattr(db, "_conn", None)
-
-def test_tribute_band_is_not_the_original_artist():
-    assert matching.score(T("Creep", "Radiohead Tribute Band", 238), T("Creep", "Radiohead", 238)) < 0.7
-
-
-def test_non_latin_titles_still_match():
-    a = T("死神", "Creepy Nuts", 200)
-    assert matching.score(a, T("死神", "Creepy Nuts", 201)) >= 0.85
-    assert matching.score(a, T("夜行性", "Creepy Nuts", 200)) < 0.85
 
 
 # ---------------- Aperçus ----------------
@@ -243,6 +240,17 @@ def test_youtube_embed_resolution(monkeypatch):
     monkeypatch.setattr(ytm, "_search_sync", lambda q, kind, lim: [
         {"id": "X1234567", "title": "Other", "artist": "Nobody", "duration": 10, "type": "track"}])
     assert ytm._embed_info("track", "qobuz", "1", "Creep", "Radiohead", 238) is None
+
+
+def test_tribute_band_is_not_the_original_artist():
+    assert matching.score(T("Creep", "Radiohead Tribute Band", 238), T("Creep", "Radiohead", 238)) < 0.7
+
+
+def test_non_latin_titles_still_match():
+    a = T("死神", "Creepy Nuts", 200)
+    assert matching.score(a, T("死神", "Creepy Nuts", 201)) >= 0.85
+    assert matching.score(a, T("夜行性", "Creepy Nuts", 200)) < 0.85
+
 
 # ---------------- Déjà téléchargé ----------------
 def _jf(name, artists, album, album_id, secs, album_artist=None):
@@ -350,10 +358,11 @@ def test_jellyfin_index_paging(monkeypatch):
         start = int(request.url.params["StartIndex"])
         pages.append(start)
         items = _lib_items()
-        # le faux serveur renvoie 8 morceaux par page : la lecture doit enchaîner les pages
         return httpx.Response(200, json={"Items": items[start:start + 8], "TotalRecordCount": len(items)})
     real = httpx.AsyncClient
     monkeypatch.setattr(library.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(config, "JELLYFIN_URL", "http://jf")
+    # on force des pages de 8 pour tester le découpage
     asyncio.run(library.refresh())
     st = library.status()
     assert st["ready"] and st["tracks"] == 14 and st["albums"] == 3 and st["error"] is None
@@ -369,7 +378,7 @@ def test_library_not_configured(monkeypatch):
 def test_search_endpoint_adds_owned(monkeypatch, tmp_path):
     lib = _setup_library(monkeypatch, tmp_path)
 
-    async def q(query, kind, lim):
+    async def q(query, kind, lim, access=None):
         return [{"source": "qobuz", "type": "track", "id": "1", "title": "Creep", "artist": "Radiohead", "duration": 238},
                 {"source": "qobuz", "type": "track", "id": "2", "title": "Karma Police", "artist": "Radiohead", "duration": 264}]
 
@@ -379,3 +388,139 @@ def test_search_endpoint_adds_owned(monkeypatch, tmp_path):
     monkeypatch.setattr(main.ytm, "search", y)
     r = TestClient(main.app).get("/api/search", params={"q": "radiohead"}).json()["results"]
     assert r[0]["owned"]["state"] == "complete" and "owned" not in r[1]
+
+
+# ---------------- Comptes utilisateurs ----------------
+import pytest
+
+
+@pytest.fixture
+def authed(tmp_path, monkeypatch):
+    """App avec connexion Jellyfin activée (Jellyfin simulé) et base temporaire."""
+    from app import auth, config, db
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "AUTH_ENABLED", True)
+    monkeypatch.setattr(config, "JELLYFIN_URL", "http://jf")
+    monkeypatch.setattr(config, "SECRET_KEY", "test-secret")
+    users = {"alice": ("pw1", "ida", False), "root": ("pw2", "idr", True)}
+
+    async def fake_login(username, password, ip):
+        u = users.get(username)
+        if not u or u[0] != password:
+            raise main.HTTPException(401, "Identifiants Jellyfin incorrects")
+        return {"id": u[1], "name": username, "is_admin": u[2]}
+    monkeypatch.setattr(auth, "jellyfin_login", fake_login)
+
+    async def jf_users():
+        return [{"Id": "ida", "Name": "alice", "Policy": {}}, {"Id": "idb", "Name": "bob", "Policy": {}},
+                {"Id": "idr", "Name": "root", "Policy": {"IsAdministrator": True}}]
+    monkeypatch.setattr(main, "_jellyfin_users", jf_users)
+    seen = []
+
+    async def q(query, kind, lim, access=None):
+        seen.append(access)
+        return []
+
+    async def y(*a):
+        return []
+    monkeypatch.setattr(main.qobuz, "search", q)
+    monkeypatch.setattr(main.ytm, "search", y)
+    with TestClient(main.app) as c:
+        c.seen = seen
+        yield c
+    monkeypatch.setattr(db, "_conn", None)
+
+
+def login(c, name, pw):
+    return c.post("/api/login", json={"username": name, "password": pw})
+
+
+def test_requires_login(authed):
+    assert authed.get("/api/search", params={"q": "abc"}).status_code == 401
+    assert authed.get("/api/history").status_code == 401
+    assert authed.get("/api/me").json()["authenticated"] is False
+    assert login(authed, "alice", "bad").status_code == 401
+    assert authed.get("/").status_code == 200  # la page de connexion elle-même reste publique
+
+
+def test_login_logout(authed):
+    r = login(authed, "alice", "pw1")
+    assert r.status_code == 200 and r.json()["name"] == "alice" and not r.json()["is_admin"]
+    assert authed.get("/api/me").json()["authenticated"] is True
+    authed.post("/api/logout")
+    assert authed.get("/api/me").json()["authenticated"] is False
+
+
+def test_user_without_key_has_no_qobuz(authed):
+    login(authed, "alice", "pw1")
+    r = authed.get("/api/search", params={"q": "radiohead"}).json()
+    assert "qobuz" in r["errors"] and authed.seen == []
+    assert authed.post("/api/download", json={"source": "qobuz", "type": "track", "id": "1"}).status_code == 403
+
+
+def test_admin_grants_shared_key(authed):
+    login(authed, "root", "pw2")
+    users = {u["name"]: u for u in authed.get("/api/admin/users").json()}
+    assert set(users) == {"alice", "bob", "root"}
+    assert authed.put("/api/admin/users/ida", json={"use_shared": True}).status_code == 200
+    login(authed, "alice", "pw1")
+    assert authed.get("/api/me").json()["qobuz"]["mode"] == "shared"
+    authed.get("/api/search", params={"q": "radiohead"})
+    assert authed.seen[-1]["key"] == "shared"
+    assert authed.get("/api/admin/users").status_code == 403  # alice n'est pas admin
+
+
+def test_personal_key_is_validated_encrypted_and_has_priority(authed, monkeypatch):
+    from app import db
+    checked = []
+
+    async def validate(email, token):
+        checked.append((email, token))
+        if token.startswith("bad"):
+            raise RuntimeError("401")
+    monkeypatch.setattr(main.qobuz, "validate", validate)
+    login(authed, "alice", "pw1")
+    assert authed.put("/api/account/qobuz", json={"email": "a@x.fr", "token": "bad" + "x" * 30}).status_code == 400
+    assert db.get_user("ida")["qobuz_token"] is None
+    tok = "good" + "x" * 40
+    r = authed.put("/api/account/qobuz", json={"email": "a@x.fr", "token": tok})
+    assert r.status_code == 200 and r.json()["qobuz"] == {"mode": "own", "own_email": "a@x.fr", "shared_allowed": False}
+    assert tok not in str(db.get_user("ida")) and tok not in r.text  # chiffré en base, jamais renvoyé
+    authed.get("/api/search", params={"q": "radiohead"})
+    assert authed.seen[-1]["token"] == tok and authed.seen[-1]["key"] == "user:ida"
+    authed.put("/api/admin/users/ida", json={"use_shared": True})  # pas admin : refusé
+    assert authed.delete("/api/account/qobuz").json()["qobuz"]["mode"] is None
+
+
+def test_history_is_per_user_admin_sees_all(authed):
+    from app import db
+    base = {"source": "qobuz", "type": "track", "title": "T", "artist": "A", "detail": "", "note": "", "status": "completed"}
+    db.save({**base, "id": "h1", "created": 1.0, "user_id": "ida", "user_name": "alice"})
+    db.save({**base, "id": "h2", "created": 2.0, "user_id": "idb", "user_name": "bob"})
+    login(authed, "alice", "pw1")
+    assert [j["id"] for j in authed.get("/api/history").json()] == ["h1"]
+    login(authed, "root", "pw2")
+    assert [j["id"] for j in authed.get("/api/history").json()] == ["h2", "h1"]
+
+
+def test_token_encryption_roundtrip_and_wrong_key(monkeypatch):
+    from app import auth, config
+    monkeypatch.setattr(config, "SECRET_KEY", "k1")
+    blob = auth.encrypt("secret-token")
+    assert blob != "secret-token" and auth.decrypt(blob) == "secret-token"
+    monkeypatch.setattr(config, "SECRET_KEY", "k2")
+    assert auth.decrypt(blob) is None
+
+
+def test_user_download_script_env_not_argv(monkeypatch):
+    from app import qobuz
+    seen = {}
+
+    def fake_exec(cmd, access=None):
+        seen["cmd"], seen["env"] = cmd, qobuz._env(access)
+        return 0, "ok"
+    monkeypatch.setattr(qobuz, "_exec", fake_exec)
+    ok, _ = qobuz.run_download("https://play.qobuz.com/track/1", {"key": "user:x", "email": "e@x", "token": "s3cr3t-value"})
+    assert ok and "s3cr3t-value" not in " ".join(seen["cmd"]) and seen["env"]["ORCH_QOBUZ_TOKEN"] == "s3cr3t-value"
+    qobuz.run_download("https://play.qobuz.com/track/1", {"key": "shared", "email": None, "token": None})
+    assert seen["cmd"][:4] == ["python", "-m", "qobuz_dl", "dl"] and seen["env"] == {}

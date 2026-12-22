@@ -45,6 +45,22 @@
   .panel a { color:var(--accent); }
   .ytwrap { position:relative; width:100%; max-width:520px; aspect-ratio:16/9; background:#000; border-radius:8px; overflow:hidden; }
   .ytwrap iframe { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  .bar { display:flex; align-items:center; gap:8px; justify-content:flex-end; margin:-6px 0 12px; font-size:13px; color:var(--muted); flex-wrap:wrap; }
+  .bar button { padding:6px 12px; font-size:13px; }
+  .bar .who { margin-right:auto; }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; max-width:560px; width:calc(100% - 24px); padding:20px; }
+  dialog::backdrop { background:rgba(0,0,0,.6); }
+  dialog h3 { margin:0 0 10px; }
+  dialog input[type=text], dialog input[type=password], dialog textarea { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:16px; margin:4px 0 10px; font-family:inherit; }
+  dialog .help { color:var(--muted); font-size:13px; }
+  dialog .help code { background:var(--bg); padding:1px 5px; border-radius:4px; word-break:break-all; }
+  dialog .actions { display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap; margin-top:8px; }
+  dialog details { margin:8px 0; }
+  .urow { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); }
+  .urow .n { flex:1; min-width:0; } .urow label { display:flex; gap:6px; align-items:center; white-space:nowrap; }
+  .ok { color:var(--ok); } .warnt { color:#ffb020; }
+  #login { max-width:380px; margin:12vh auto 0; }
+  #login input { display:block; width:100%; padding:11px 14px; margin-bottom:10px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:16px; }
   @media (max-width:640px) {
     main { padding:14px 12px 60px; }
     .item .row { flex-wrap:wrap; }
@@ -59,7 +75,23 @@
 </style>
 </head>
 <body>
-<main>
+<main id="login" hidden>
+  <h2 style="margin-top:0">Connexion</h2>
+  <p class="msg" style="padding:0 0 12px">Utilise ton compte Jellyfin (même identifiant et mot de passe).</p>
+  <form id="lf" style="display:block">
+    <input type="text" id="lu" placeholder="Nom d'utilisateur" autocomplete="username" autocapitalize="none" required>
+    <input type="password" id="lp" placeholder="Mot de passe" autocomplete="current-password">
+    <button class="primary" style="width:100%">Se connecter</button>
+  </form>
+  <div id="lerr" class="err"></div>
+</main>
+<main id="app" hidden>
+  <div class="bar" id="bar">
+    <span class="who" id="who"></span>
+    <button id="b-acc">Mon compte Qobuz</button>
+    <button id="b-adm" hidden>Utilisateurs</button>
+    <button id="b-out" hidden>Déconnexion</button>
+  </div>
   <form id="f">
     <input type="search" id="q" placeholder="Artiste, titre, album…" autofocus>
     <select id="type"><option value="track">Titres</option><option value="album">Albums</option></select>
@@ -73,8 +105,48 @@
   <input type="search" id="hq" placeholder="Filtrer l'historique…" style="width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);margin-bottom:6px">
   <div id="history"><div class="msg">Chargement…</div></div>
 </main>
+
+<dialog id="d-acc">
+  <h3>Mon compte Qobuz</h3>
+  <div id="acc-status" style="margin-bottom:10px"></div>
+  <form id="acc-f" method="dialog">
+    <label class="help">Email du compte Qobuz (facultatif, sert juste d'étiquette)</label>
+    <input type="text" id="acc-email" autocomplete="off" placeholder="toi@exemple.fr">
+    <label class="help">Token Qobuz</label>
+    <input type="password" id="acc-token" autocomplete="off" placeholder="Colle ton token ici">
+    <details><summary class="help">Comment trouver mon token ?</summary>
+      <ol class="help">
+        <li>Ouvre <a href="https://play.qobuz.com" target="_blank" rel="noopener" style="color:var(--accent)">play.qobuz.com</a> sur ordinateur et connecte-toi.</li>
+        <li>Appuie sur <b>F12</b> puis ouvre l'onglet <b>Console</b>.</li>
+        <li>Colle cette ligne puis Entrée : <code>JSON.parse(localStorage.localuser).token</code></li>
+        <li>Copie le texte affiché (sans les guillemets) et colle-le ci-dessus.</li>
+      </ol>
+      <div class="help">Si la console refuse de coller, tape d'abord <code>allow pasting</code>. Alternative : F12 &gt; Stockage (ou Application) &gt; Stockage local &gt; play.qobuz.com &gt; <code>localuser</code> &gt; <code>token</code>. Le token donne accès à ton abonnement : ne le partage pas. Il est chiffré ici et tu peux le supprimer à tout moment.</div>
+    </details>
+    <div id="acc-err" class="err"></div>
+    <div class="actions">
+      <button type="button" id="acc-del" hidden>Supprimer ma clé</button>
+      <button type="button" id="acc-close">Fermer</button>
+      <button class="primary" id="acc-save" type="submit">Vérifier et enregistrer</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="d-adm">
+  <h3>Utilisateurs</h3>
+  <p class="help">Coche les utilisateurs autorisés à utiliser la clé Qobuz commune (celle de qobuz-dl). Si quelqu'un a sa propre clé, elle passe en premier. Les administrateurs y ont toujours accès.</p>
+  <div id="adm-list"></div>
+  <div class="actions"><button id="adm-close" type="button">Fermer</button></div>
+</dialog>
 <script>
 const $ = s => document.querySelector(s);
+const _fetch = window.fetch.bind(window);
+window.fetch = async (...a) => {
+  const r = await _fetch(...a);
+  if (r.status === 401 && !String(a[0]).includes('api/login') && me) { me = null; showLogin(); }
+  return r;
+};
+let me = null, timer = null;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let current = [], visible = [];
 
@@ -204,7 +276,7 @@ const fmtDate = t => new Date(t * 1000).toLocaleString('fr-FR', { dateStyle:'sho
 function jobRow(j, withDate) {
   return `<div class="row"><div class="meta">
     <div class="title">${esc(j.title || j.id)}</div>
-    <div class="sub">${esc(j.artist)} · ${srcName(j)}${withDate ? ' · ' + fmtDate(j.created) : ''} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
+    <div class="sub">${esc(j.artist)} · ${srcName(j)}${withDate ? ' · ' + fmtDate(j.created) : ''}${me && me.is_admin && me.auth_enabled && j.user_name ? ' · 👤 ' + esc(j.user_name) : ''} · <span class="st-${j.status}">${LABEL[j.status] || j.status}</span>${j.note ? ' · ' + esc(j.note) : ''}${j.status==='failed' && j.detail ? ' — ' + esc(j.detail.slice(-160)) : ''}</div>
     ${j.status==='downloading' && j.progress != null ? `<progress max="1" value="${j.progress > 1 ? j.progress/100 : j.progress}"></progress>` : ''}
   </div></div>`;
 }
@@ -232,7 +304,78 @@ async function loadJobs() {
     if (someFinished) loadHistory();
   } catch (_) {}
 }
-loadHistory(); loadJobs(); setInterval(loadJobs, 3000);
+
+// ---- Connexion, compte, administration
+function showLogin() {
+  clearInterval(timer); timer = null;
+  $('#app').hidden = true; $('#login').hidden = false; $('#lp').value = ''; $('#lu').focus();
+}
+function showApp() {
+  $('#login').hidden = true; $('#app').hidden = false;
+  $('#who').textContent = me.auth_enabled ? '👤 ' + me.name + (me.is_admin ? ' (admin)' : '') : '';
+  $('#b-adm').hidden = !(me.is_admin && me.auth_enabled);
+  $('#b-out').hidden = !me.auth_enabled;
+  $('#b-acc').hidden = !me.auth_enabled;
+  const q = me.qobuz.mode;
+  $('#who').title = q === 'own' ? 'Qobuz : ta clé' : q === 'shared' ? 'Qobuz : clé commune' : 'Qobuz : aucune clé';
+  history = []; active = new Set(); $('#results').innerHTML = ''; $('#errs').innerHTML = '';
+  loadHistory(); loadJobs();
+  clearInterval(timer); timer = setInterval(loadJobs, 3000);
+}
+async function boot() {
+  try { const m = await (await _fetch('api/me')).json(); if (m.authenticated) { me = m; showApp(); } else showLogin(); }
+  catch (_) { showLogin(); }
+}
+$('#lf').addEventListener('submit', async e => {
+  e.preventDefault(); $('#lerr').textContent = '';
+  const r = await _fetch('api/login', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ username: $('#lu').value, password: $('#lp').value }) });
+  if (r.ok) { me = await r.json(); showApp(); }
+  else { let m = 'Erreur ' + r.status; try { m = (await r.json()).detail || m; } catch (_) {} $('#lerr').textContent = m; }
+});
+$('#b-out').addEventListener('click', async () => { await _fetch('api/logout', { method:'POST' }); me = null; showLogin(); });
+
+function accStatus() {
+  const q = me.qobuz;
+  $('#acc-status').innerHTML = q.mode === 'own' ? `<span class="ok">✓ Ta propre clé est utilisée</span>${q.own_email ? ' (' + esc(q.own_email) + ')' : ''}`
+    : q.mode === 'shared' ? '<span class="ok">✓ Tu utilises la clé Qobuz commune.</span> <span class="help">Tu peux ajouter la tienne, elle sera utilisée en priorité.</span>'
+    : '<span class="warnt">Aucune clé Qobuz : seule la recherche YouTube Music est disponible.</span> <span class="help">Ajoute ta clé ou demande l\'accès à la clé commune à l\'admin.</span>';
+  $('#acc-del').hidden = q.mode !== 'own';
+}
+$('#b-acc').addEventListener('click', () => { $('#acc-err').textContent = ''; $('#acc-token').value = ''; $('#acc-email').value = me.qobuz.own_email || ''; accStatus(); $('#d-acc').showModal(); });
+$('#acc-close').addEventListener('click', () => $('#d-acc').close());
+$('#acc-f').addEventListener('submit', async e => {
+  e.preventDefault(); const b = $('#acc-save'); $('#acc-err').textContent = '';
+  b.disabled = true; b.textContent = 'Vérification…';
+  try {
+    const r = await _fetch('api/account/qobuz', { method:'PUT', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ email: $('#acc-email').value, token: $('#acc-token').value }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.status);
+    me = d; accStatus(); showApp(); $('#d-acc').close();
+  } catch (err) { $('#acc-err').textContent = err.message; }
+  b.disabled = false; b.textContent = 'Vérifier et enregistrer';
+});
+$('#acc-del').addEventListener('click', async () => {
+  me = await (await _fetch('api/account/qobuz', { method:'DELETE' })).json(); accStatus(); showApp();
+});
+
+async function loadAdmin() {
+  const r = await _fetch('api/admin/users'); if (!r.ok) return;
+  const users = await r.json();
+  $('#adm-list').innerHTML = users.map(u => `<div class="urow"><div class="n">${esc(u.name)}${u.is_admin ? ' <span class="badge part">admin</span>' : ''}${u.has_own_key ? ' <span class="badge own">clé perso</span>' : ''}</div>
+    <label><input type="checkbox" data-id="${esc(u.id)}" ${u.use_shared || u.is_admin ? 'checked' : ''} ${u.is_admin ? 'disabled' : ''}> clé commune</label></div>`).join('') || '<div class="msg">Aucun utilisateur.</div>';
+}
+$('#b-adm').addEventListener('click', () => { loadAdmin(); $('#d-adm').showModal(); });
+$('#adm-close').addEventListener('click', () => $('#d-adm').close());
+$('#adm-list').addEventListener('change', async e => {
+  const c = e.target.closest('input[data-id]'); if (!c) return;
+  const r = await _fetch('api/admin/users/' + encodeURIComponent(c.dataset.id), { method:'PUT',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify({ use_shared: c.checked }) });
+  if (!r.ok) { c.checked = !c.checked; }
+});
+
+boot();
 </script>
 </body>
 </html>

@@ -24,6 +24,18 @@ PREVIEW_THRESHOLD = float(os.getenv("PREVIEW_THRESHOLD", "0.75"))
 LIBRARY_REFRESH_MINUTES = int(os.getenv("LIBRARY_REFRESH_MINUTES", "10"))
 
 
+# --- Comptes utilisateurs (connexion avec les identifiants Jellyfin) ---
+# Activé automatiquement si JELLYFIN_URL est renseigné ; AUTH_ENABLED=false pour le désactiver (accès libre).
+AUTH_ENABLED = bool(JELLYFIN_URL) and os.getenv("AUTH_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+# Chiffre les tokens Qobuz des utilisateurs en base. Vide = clé générée et gardée dans DATA_DIR/secret.key.
+SECRET_KEY = os.getenv("SECRET_KEY", "")
+SESSION_DAYS = int(os.getenv("SESSION_DAYS", "30"))
+# Cookie de session. Page servie dans un iframe sur le même domaine (musique.nas.…) : "lax" suffit.
+# Domaine différent de Jellyfin : COOKIE_SAMESITE=none (impose HTTPS).
+COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "auto").strip().lower()  # auto | true | false
+
+
 def jellyfin_headers() -> dict:
     """Authorization est la méthode actuelle ; X-Emby-Token reste envoyé pour les anciennes versions."""
     return {"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"', "X-Emby-Token": JELLYFIN_API_KEY}

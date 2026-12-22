@@ -8,10 +8,14 @@ import httpx
 from . import config, db, jellyfin, matching, qobuz, ytm
 
 JOBS: dict[str, dict] = {}
-_qobuz_lock = asyncio.Semaphore(1)  # un seul qobuz-dl à la fois (rate limit + base de suivi)
+_locks: dict[str, asyncio.Lock] = {}  # un seul qobuz-dl à la fois PAR compte Qobuz (rate limit + base de suivi)
 
 
-def _new(req: dict) -> dict:
+def _lock(access: dict | None) -> asyncio.Lock:
+    return _locks.setdefault(access["key"] if access else "shared", asyncio.Lock())
+
+
+def _new(req: dict, user: dict) -> dict:
     job = {
         "id": uuid.uuid4().hex[:8],
         "source": req["source"],
@@ -26,16 +30,19 @@ def _new(req: dict) -> dict:
         "item_id": req["id"],
         "duration": req.get("duration"),
         "created": time.time(),
+        "user_id": user["id"],
+        "user_name": user["name"],
     }
     JOBS[job["id"]] = job
     db.save(job)
     return job
 
 
-def submit(req: dict) -> dict:
-    job = _new(req)
+def submit(req: dict, user: dict, access: dict | None) -> dict:
+    """access : compte Qobuz de l'utilisateur (voir auth.qobuz_access), None = pas de Qobuz (YouTube/yubal seulement)."""
+    job = _new(req, user)
     runner = _run_qobuz if req["source"] == "qobuz" else _run_ytmusic
-    asyncio.get_running_loop().create_task(_guard(job, runner(job, req)))
+    asyncio.get_running_loop().create_task(_guard(job, runner(job, req, access)))
     return job
 
 
@@ -49,27 +56,31 @@ async def _guard(job: dict, coro):
         jellyfin.schedule_refresh()
 
 
-async def _run_qobuz(job: dict, req: dict):
+async def _run_qobuz(job: dict, req: dict, access: dict | None):
     url = qobuz.download_url(req["type"], req["id"])
-    async with _qobuz_lock:
+    async with _lock(access):
         job["status"] = "downloading"
-        ok, tail = await asyncio.to_thread(qobuz.run_download, url)
+        ok, tail = await asyncio.to_thread(qobuz.run_download, url, access)
     job.update(status="completed" if ok else "failed", detail=tail, progress=1.0 if ok else None)
 
-async def _run_ytmusic(job: dict, req: dict):
+
+async def _run_ytmusic(job: dict, req: dict, access: dict | None):
     """Un résultat YouTube peut exister sur Qobuz sans être dans les premiers résultats : on vérifie
     avec une recherche ciblée « artiste titre » avant de se rabattre sur yubal."""
     try:
-        cands = await qobuz.search(f"{req.get('artist', '')} {req.get('title', '')}".strip(), req["type"], 8)
+        if access is None:
+            raise LookupError("pas d'accès Qobuz pour cet utilisateur")
+        cands = await qobuz.search(f"{req.get('artist', '')} {req.get('title', '')}".strip(), req["type"], 8, access)
         probe = {"title": req.get("title", ""), "artist": req.get("artist", ""),
                  "duration": req.get("duration"), "type": req["type"]}
         best = max(cands, key=lambda c: matching.score(probe, c), default=None)
         if best and matching.score(probe, best) >= config.MATCH_THRESHOLD:
             job.update(source="qobuz", note="Trouvé sur Qobuz, téléchargé en qualité Qobuz")
-            return await _run_qobuz(job, {**req, "id": best["id"], "source": "qobuz"})
+            return await _run_qobuz(job, {**req, "id": best["id"], "source": "qobuz"}, access)
     except Exception:
         pass  # Qobuz indisponible : on continue avec yubal
     await _run_yubal(job, req)
+
 
 async def _run_yubal(job: dict, req: dict):
     url = await ytm.resolve_url(req["type"], req["id"])

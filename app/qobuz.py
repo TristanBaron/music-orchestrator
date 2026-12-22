@@ -28,6 +28,9 @@ with contextlib.redirect_stdout(sink):
         token = ini_token or cfg.get(sec, "password", fallback="")
     else:
         token = _keyring_load("auth_token") or ini_token
+    import os
+    if os.environ.get("ORCH_QOBUZ_TOKEN"):  # clé personnelle d'un utilisateur (jamais passée en argument)
+        email, token = os.environ.get("ORCH_QOBUZ_EMAIL") or email, os.environ["ORCH_QOBUZ_TOKEN"]
     pwd = token or cfg.get(sec, "password", fallback="")
     app_id = cfg.get(sec, "app_id")
     secrets = [s for s in cfg.get(sec, "secrets").split(",") if s]
@@ -67,15 +70,48 @@ def _client():
     return docker.from_env()
 
 
-def _exec(cmd: list[str]) -> tuple[int, str]:
+def _env(access: dict | None) -> dict:
+    """Clé personnelle -> variables d'environnement de l'exec (pas visibles dans `ps`). Clé commune -> rien."""
+    if access and access.get("token"):
+        return {"ORCH_QOBUZ_EMAIL": access.get("email") or "", "ORCH_QOBUZ_TOKEN": access["token"]}
+    return {}
+
+
+def _exec(cmd: list[str], access: dict | None = None) -> tuple[int, str]:
     container = _client().containers.get(config.QOBUZ_CONTAINER)
-    res = container.exec_run(cmd, demux=False)
+    res = container.exec_run(cmd, demux=False, environment=_env(access))
     return res.exit_code, (res.output or b"").decode("utf-8", "replace")
 
 
-async def search(query: str, kind: str, limit: int) -> list[dict]:
+# Téléchargement avec une clé personnelle : config.ini temporaire (copie de celui de qobuz-dl, email/token remplacés),
+# supprimé à la fin. Le token ne reste donc jamais sur le disque du NAS. --no-db : pas de base de suivi par utilisateur.
+_USER_DL_SCRIPT = r'''
+import os, sys, shutil, tempfile, subprocess, configparser
+base = os.path.join(os.environ.get("CONFIG_DIR") or os.path.expanduser("~/.config"), "qobuz-dl", "config.ini")
+cfg = configparser.ConfigParser(interpolation=None)
+cfg.read(base, encoding="utf-8")
+sec = "qobuz" if cfg.has_section("qobuz") else "DEFAULT"
+token = os.environ.pop("ORCH_QOBUZ_TOKEN")
+email = os.environ.pop("ORCH_QOBUZ_EMAIL", "")
+for k, v in (("email", email), ("auth_token", token), ("user_auth_token", token), ("password", ""), ("disable_keyring", "true")):
+    cfg.set(sec, k, v)
+tmp = tempfile.mkdtemp(prefix="orch-")
+try:
+    os.makedirs(os.path.join(tmp, "qobuz-dl"))
+    with open(os.path.join(tmp, "qobuz-dl", "config.ini"), "w", encoding="utf-8") as f:
+        cfg.write(f)
+    env = dict(os.environ, CONFIG_DIR=tmp)
+    r = subprocess.run([sys.executable, "-m", "qobuz_dl", "dl", "--no-db"] + sys.argv[1:], env=env, capture_output=True, text=True)
+    sys.stdout.write((r.stdout or "") + (r.stderr or ""))
+    sys.exit(r.returncode)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+'''
+
+
+async def search(query: str, kind: str, limit: int, access: dict | None = None) -> list[dict]:
     code, out = await asyncio.to_thread(
-        _exec, ["python", "-c", _SEARCH_SCRIPT, query, kind, str(limit)]
+        _exec, ["python", "-c", _SEARCH_SCRIPT, query, kind, str(limit)], access
     )
     if MARK not in out:
         raise RuntimeError(f"recherche Qobuz échouée (code {code}) : {out[-300:]}")
@@ -89,13 +125,22 @@ def download_url(kind: str, item_id: str) -> str:
     return f"https://play.qobuz.com/{kind}/{item_id}"
 
 
-def run_download(url: str) -> tuple[bool, str]:
-    cmd = ["python", "-m", "qobuz_dl", "dl", url]
+async def validate(email: str, token: str) -> None:
+    """Vérifie une clé personnelle (lève RuntimeError si Qobuz la refuse)."""
+    await search("test", "track", 1, {"key": "check", "email": email, "token": token})
+
+
+def run_download(url: str, access: dict | None = None) -> tuple[bool, str]:
+    extra = [url]
     if config.QOBUZ_OUT_DIR:
-        cmd += ["-d", config.QOBUZ_OUT_DIR]
+        extra += ["-d", config.QOBUZ_OUT_DIR]
     if config.QOBUZ_QUALITY:
-        cmd += ["-q", config.QOBUZ_QUALITY]
-    code, out = _exec(cmd)
+        extra += ["-q", config.QOBUZ_QUALITY]
+    if access and access.get("token"):
+        cmd = ["python", "-c", _USER_DL_SCRIPT, *extra]
+    else:
+        cmd = ["python", "-m", "qobuz_dl", "dl", *extra]
+    code, out = _exec(cmd, access)
     tail = out.strip()[-400:]
     ok = code == 0 and "Traceback" not in out and "Invalid url" not in out
     return ok, tail

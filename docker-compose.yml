@@ -10,7 +10,13 @@ services:
       YUBAL_URL: http://yubal:8000      # or http://IP_NAS:PORT if not on the same docker network
       JELLYFIN_URL: http://jellyfin:8096
       JELLYFIN_API_KEY: "change-me"     # Jellyfin Dashboard > API Key
+
+      # --- Accounts (if JELLYFIN_URL is registered) ---
+      SECRET_KEY: "change-me-long-random"  # encrypt Qobuz tokens : do not change it afterwards
       MATCH_THRESHOLD: "0.85"
+      # JELLYFIN_URL needs to be the adress this container can access (peut rester http://jellyfin:8096)
+      # COOKIE_SAMESITE: lax              # "none" if the orchestrator is not on the same domain as Jellyfin
+      # AUTH_ENABLED: "false"             # to deactivate the login (free access, LAN only)
       # QOBUZ_OUT_DIR: /downloads       # optionnal, otherwise folder of config.ini from qobuz-dl
     volumes:
       - /mnt/tank/configs/music-orchestrator:/data

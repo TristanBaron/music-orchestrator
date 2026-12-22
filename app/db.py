@@ -8,8 +8,9 @@ from . import config
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 FIELDS = ("id", "source", "type", "title", "artist", "status", "detail", "note", "created",
-          "item_source", "item_id", "duration")
-_NEW_COLUMNS = (("item_source", "TEXT"), ("item_id", "TEXT"), ("duration", "REAL"))
+          "item_source", "item_id", "duration", "user_id", "user_name")
+_NEW_COLUMNS = (("item_source", "TEXT"), ("item_id", "TEXT"), ("duration", "REAL"),
+                ("user_id", "TEXT"), ("user_name", "TEXT"))
 
 
 def init() -> None:
@@ -27,6 +28,13 @@ def init() -> None:
         for name, typ in _NEW_COLUMNS:
             if name not in have:
                 _conn.execute(f"ALTER TABLE history ADD COLUMN {name} {typ}")
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, is_admin INTEGER DEFAULT 0, "
+            "use_shared INTEGER DEFAULT 0, qobuz_email TEXT, qobuz_token TEXT, last_login REAL)"
+        )
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, expires REAL)"
+        )
         # Jobs coupés par un redémarrage : on ne les laisse pas « en cours » pour toujours.
         _conn.execute(
             "UPDATE history SET status='failed', detail='interrompu par un redémarrage' "
@@ -49,19 +57,89 @@ def save(job: dict) -> None:
         pass  # l'historique ne doit jamais casser un téléchargement
 
 
-def _select(where: str, limit: int) -> list[dict]:
+def _select(where: str, limit: int, args: tuple = ()) -> list[dict]:
     if _conn is None:
         return []
     with _lock:
         rows = _conn.execute(
-            f"SELECT * FROM history WHERE {where} ORDER BY created DESC LIMIT ?", (limit,)
+            f"SELECT * FROM history WHERE {where} ORDER BY created DESC LIMIT ?", (*args, limit)
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def recent(limit: int = 200) -> list[dict]:
-    return _select("status IN ('completed', 'failed')", limit)
+def recent(limit: int = 200, user_id: str | None = None) -> list[dict]:
+    """user_id=None : tout l'historique (admin). Sinon uniquement celui de cet utilisateur."""
+    if user_id is None:
+        return _select("status IN ('completed', 'failed')", limit)
+    return _select("status IN ('completed', 'failed') AND user_id = ?", limit, (user_id,))
 
 
 def completed(limit: int = 5000) -> list[dict]:
     return _select("status = 'completed'", limit)
+
+
+# ---------------------------------------------------------------- utilisateurs / sessions
+def _one(sql: str, args: tuple = ()):
+    if _conn is None:
+        return None
+    with _lock:
+        r = _conn.execute(sql, args).fetchone()
+    return dict(r) if r else None
+
+
+def _run(sql: str, args: tuple = ()) -> None:
+    if _conn is None:
+        return
+    with _lock:
+        _conn.execute(sql, args)
+        _conn.commit()
+
+
+def upsert_user(uid: str, name: str, is_admin: bool, login: bool = False) -> None:
+    import time
+    _run(
+        "INSERT INTO users (id, name, is_admin, last_login) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, is_admin=excluded.is_admin, "
+        "last_login=COALESCE(excluded.last_login, users.last_login)",
+        (uid, name, int(is_admin), time.time() if login else None),
+    )
+
+
+def get_user(uid: str) -> dict | None:
+    return _one("SELECT * FROM users WHERE id = ?", (uid,))
+
+
+def list_users() -> list[dict]:
+    if _conn is None:
+        return []
+    with _lock:
+        rows = _conn.execute("SELECT * FROM users ORDER BY lower(name)").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_shared(uid: str, allowed: bool) -> None:
+    _run("UPDATE users SET use_shared = ? WHERE id = ?", (int(allowed), uid))
+
+
+def set_qobuz(uid: str, email: str | None, token_enc: str | None) -> None:
+    _run("UPDATE users SET qobuz_email = ?, qobuz_token = ? WHERE id = ?", (email, token_enc, uid))
+
+
+def create_session(token_hash: str, uid: str, expires: float) -> None:
+    _run("INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)", (token_hash, uid, expires))
+
+
+def get_session(token_hash: str) -> dict | None:
+    import time
+    return _one(
+        "SELECT u.*, s.expires FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE s.token = ? AND s.expires > ?", (token_hash, time.time()))
+
+
+def delete_session(token_hash: str) -> None:
+    _run("DELETE FROM sessions WHERE token = ?", (token_hash,))
+
+
+def purge_sessions() -> None:
+    import time
+    _run("DELETE FROM sessions WHERE expires <= ?", (time.time(),))
