@@ -30,6 +30,9 @@ MUSIC_DIR = os.getenv("MUSIC_DIR", "").rstrip("/")
 # Sous-dossier des playlists, DANS MUSIC_DIR (les chemins du .m3u sont relatifs à lui).
 PLAYLISTS_SUBDIR = os.getenv("PLAYLISTS_SUBDIR", "_Playlists")
 
+# Nombre maximum de titres lus dans une playlist importée (les suivants sont ignorés, avec un avertissement).
+MAX_PLAYLIST_TRACKS = int(os.getenv("MAX_PLAYLIST_TRACKS", "500"))
+
 # --- Comptes utilisateurs (connexion avec les identifiants Jellyfin) ---
 # Activé automatiquement si JELLYFIN_URL est renseigné ; AUTH_ENABLED=false pour le désactiver (accès libre).
 AUTH_ENABLED = bool(JELLYFIN_URL) and os.getenv("AUTH_ENABLED", "true").strip().lower() not in ("false", "0", "no")

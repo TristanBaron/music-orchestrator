@@ -66,6 +66,56 @@ sys.stdout.write("@@JSON@@" + json.dumps(out))
 '''
 
 
+# Playlist Qobuz (nom + titres) : même authentification que la recherche (clé perso par variables d'environnement).
+_PLAYLIST_SCRIPT = r'''
+import sys, json, logging, configparser, contextlib, io
+logging.disable(logging.CRITICAL)
+sink = io.StringIO()
+with contextlib.redirect_stdout(sink):
+    from qobuz_dl.cli import CONFIG_FILE, _keyring_load
+    from qobuz_dl.utils import read_config_file
+    from qobuz_dl.qopy import Client
+    cfg = configparser.ConfigParser(interpolation=None)
+    read_config_file(cfg, CONFIG_FILE)
+    sec = "qobuz" if cfg.has_section("qobuz") else "DEFAULT"
+    email = cfg.get(sec, "email")
+    ini_token = cfg.get(sec, "auth_token", fallback="")
+    nokr = str(cfg.get(sec, "disable_keyring", fallback="false")).strip().lower() in ("true", "yes", "y", "1")
+    if nokr:
+        token = ini_token or cfg.get(sec, "password", fallback="")
+    else:
+        token = _keyring_load("auth_token") or ini_token
+    import os
+    if os.environ.get("ORCH_QOBUZ_TOKEN"):  # clé personnelle d'un utilisateur (jamais passée en argument)
+        email, token = os.environ.get("ORCH_QOBUZ_EMAIL") or email, os.environ["ORCH_QOBUZ_TOKEN"]
+    pwd = token or cfg.get(sec, "password", fallback="")
+    app_id = cfg.get(sec, "app_id")
+    secrets = [s for s in cfg.get(sec, "secrets").split(",") if s]
+    client = Client(email, pwd, app_id, secrets, user_auth_token=token)
+    chunks = list(client.get_plist_meta(sys.argv[1]))
+
+out = {"name": (chunks[0].get("name") if chunks else "") or "", "tracks": []}
+for ch in chunks:
+    for it in (ch.get("tracks") or {}).get("items", []):
+        if it.get("streamable") is False:
+            continue
+        title = it.get("title", "")
+        if it.get("version"):
+            title += " (" + it["version"] + ")"
+        perf = it.get("performer") or {}
+        out["tracks"].append({"id": str(it["id"]), "title": title, "artist": perf.get("name") or "",
+                              "duration": it.get("duration")})
+sys.stdout.write("@@JSON@@" + json.dumps(out))
+'''
+
+
+async def fetch_playlist(playlist_id: str, access: dict | None) -> dict:
+    code, out = await asyncio.to_thread(_exec, ["python", "-c", _PLAYLIST_SCRIPT, playlist_id], access)
+    if MARK not in out:
+        raise RuntimeError(f"lecture de la playlist Qobuz échouée (code {code}) : {out[-300:]}")
+    return json.loads(out.split(MARK, 1)[1])
+
+
 def _client():
     return docker.from_env()
 

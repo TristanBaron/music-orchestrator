@@ -37,6 +37,17 @@ def init() -> None:
             "owner_name TEXT, shared INTEGER DEFAULT 0)"
         )
         _conn.execute(
+            "CREATE TABLE IF NOT EXISTS syncs (id TEXT PRIMARY KEY, owner_id TEXT, owner_name TEXT, provider TEXT, "
+            "source_id TEXT, source_url TEXT, title TEXT, targets TEXT, mirror INTEGER DEFAULT 0, "
+            "active INTEGER DEFAULT 0, frequency_hours INTEGER DEFAULT 24, created REAL, last_run REAL, "
+            "next_run REAL, status TEXT DEFAULT 'idle', report TEXT)"
+        )
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS sync_tracks (sync_id TEXT, ref TEXT, title TEXT, artist TEXT, path TEXT, "
+            "state TEXT, added_to TEXT, PRIMARY KEY (sync_id, ref))"
+        )
+        _conn.execute("UPDATE syncs SET status='idle' WHERE status='running'")  # synchro coupée par un redémarrage
+        _conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, expires REAL)"
         )
         # Jobs coupés par un redémarrage : on ne les laisse pas « en cours » pour toujours.
@@ -157,3 +168,73 @@ def add_playlist(filename: str, name: str, owner_id: str, owner_name: str, share
 
 def get_playlist(filename: str) -> dict | None:
     return _one("SELECT * FROM playlists WHERE filename = ?", (filename,))
+
+
+# ---------------------------------------------------------------- synchronisations de playlists
+_SYNC_COLS = {"title", "targets", "mirror", "active", "frequency_hours", "last_run", "next_run", "status", "report"}
+
+
+def sync_add(row: dict) -> None:
+    cols = ("id", "owner_id", "owner_name", "provider", "source_id", "source_url", "title", "targets", "mirror",
+            "active", "frequency_hours", "created", "last_run", "next_run", "status", "report")
+    _run(f"INSERT INTO syncs ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", tuple(row.get(c) for c in cols))
+
+
+def sync_get(sid: str) -> dict | None:
+    return _one("SELECT * FROM syncs WHERE id = ?", (sid,))
+
+
+def sync_list(owner_id: str | None = None) -> list[dict]:
+    if _conn is None:
+        return []
+    with _lock:
+        if owner_id is None:
+            rows = _conn.execute("SELECT * FROM syncs ORDER BY created DESC").fetchall()
+        else:
+            rows = _conn.execute("SELECT * FROM syncs WHERE owner_id = ? ORDER BY created DESC", (owner_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def sync_find(owner_id: str, provider: str, source_id: str) -> dict | None:
+    return _one("SELECT * FROM syncs WHERE owner_id = ? AND provider = ? AND source_id = ?",
+                (owner_id, provider, source_id))
+
+
+def sync_update(sid: str, **fields) -> None:
+    bad = set(fields) - _SYNC_COLS
+    if bad:
+        raise ValueError(f"colonnes inconnues : {bad}")
+    if not fields:
+        return
+    _run(f"UPDATE syncs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?", (*fields.values(), sid))
+
+
+def sync_delete(sid: str) -> None:
+    _run("DELETE FROM sync_tracks WHERE sync_id = ?", (sid,))
+    _run("DELETE FROM syncs WHERE id = ?", (sid,))
+
+
+def sync_due(now: float) -> list[dict]:
+    if _conn is None:
+        return []
+    with _lock:
+        rows = _conn.execute("SELECT * FROM syncs WHERE active = 1 AND status != 'running' AND next_run IS NOT NULL "
+                             "AND next_run <= ?", (now,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def tracks_get(sid: str) -> dict[str, dict]:
+    if _conn is None:
+        return {}
+    with _lock:
+        rows = _conn.execute("SELECT * FROM sync_tracks WHERE sync_id = ?", (sid,)).fetchall()
+    return {r["ref"]: dict(r) for r in rows}
+
+
+def track_save(sid: str, ref: str, title: str, artist: str, path: str | None, state: str, added_to: str = "[]") -> None:
+    _run("INSERT OR REPLACE INTO sync_tracks (sync_id, ref, title, artist, path, state, added_to) VALUES (?,?,?,?,?,?,?)",
+         (sid, ref, title, artist, path, state, added_to))
+
+
+def track_delete(sid: str, ref: str) -> None:
+    _run("DELETE FROM sync_tracks WHERE sync_id = ? AND ref = ?", (sid, ref))

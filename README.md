@@ -41,3 +41,15 @@ Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un sélecteur «
 - Perso : `alice - Road trip.m3u` (alice et les admins) ; partagée : `Road trip.m3u` (tous). Un `.m3u` déjà présent est traité comme partagé.
 - Les nouveaux fichiers sont repérés par date puis filtrés par leurs tags (mutagen) : un autre téléchargement simultané n'est pas ajouté.
 - Un titre déjà présent (qobuz-dl l'ignore) n'est pas ajouté : aucun nouveau fichier n'apparaît.
+
+
+## Synchronisation de playlists
+
+Section « Importer une playlist » : colle un lien de playlist **Qobuz, YouTube Music, Deezer ou Spotify**.
+
+- **Destination** : un nouveau `.m3u` au nom de la playlist, ou les playlists cochées dans « Playlists : … » (m3u existants).
+- **Téléchargement unique** ou **Synchroniser** (vérification toutes les 6 h / chaque jour / chaque semaine, modifiable ensuite). On peut arrêter, reprendre ou supprimer une synchro à tout moment ; supprimer ne touche ni aux fichiers audio ni aux `.m3u`.
+- Pour chaque titre : déjà dans la bibliothèque (index des tags, mis à jour automatiquement) → sinon Qobuz → sinon YouTube Music (yubal). Les titres introuvables sont listés dans « Détails » et réessayés à chaque synchro.
+- **Miroir** (option par synchro) : retire du `.m3u` les titres supprimés de la source, mais uniquement ceux que la synchro y avait ajoutés. Jamais les fichiers audio, jamais tes ajouts manuels.
+- Les téléchargements d'une synchro ne remplissent pas l'historique ; le résultat est dans la carte de la synchro.
+- Limites : 500 titres par playlist ; Spotify passe par la page d'intégration publique (non officielle, ~100 titres max, peut changer) ; playlists privées non lisibles.

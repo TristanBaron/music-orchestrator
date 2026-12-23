@@ -97,12 +97,20 @@ def create(name: str, shared: bool, user: dict) -> dict:
 
 # ------------------------------------------------------------------ repérage des fichiers téléchargés
 def new_files(since: float) -> list[str]:
-    """Fichiers audio apparus ou modifiés depuis `since` (mtime/ctime), hors dossier des playlists."""
+    """Fichiers audio apparus ou modifiés depuis `since` (mtime/ctime), hors dossier des playlists.
+    Un fichier créé modifie la date de son dossier : on ne regarde donc le détail que des dossiers récents."""
     skip = os.path.abspath(pl_dir())
     out = []
     for root, dirs, files in os.walk(config.MUSIC_DIR):
         if os.path.abspath(root) == skip:
             dirs[:] = []
+            continue
+        try:
+            st = os.stat(root)
+            recent = max(st.st_mtime, st.st_ctime) >= since
+        except OSError:
+            recent = True
+        if not recent:
             continue
         for f in files:
             if os.path.splitext(f)[1].lower() in AUDIO:
@@ -138,9 +146,10 @@ def read_tags(path: str) -> dict:
             "disc": num(g("discnumber")) or 1, "duration": int(info.length) if info and getattr(info, "length", 0) else None}
 
 
-def select(kind: str, title: str, artist: str, duration, files: list[str], tagger=read_tags) -> list[tuple[str, dict]]:
+def select(kind: str, title: str, artist: str, duration, files: list[str], tagger=None) -> list[tuple[str, dict]]:
     """Parmi les nouveaux fichiers, ceux qui correspondent à la demande (d'autres téléchargements peuvent tomber
     dans la même fenêtre : autre utilisateur, tâche planifiée de yubal…). Retourne [(chemin, tags)] dans l'ordre."""
+    tagger = tagger or read_tags  # résolu à l'appel (et non à la définition)
     tags = {p: tagger(p) for p in files}
     thr = config.PREVIEW_THRESHOLD
     if kind == "track":
@@ -162,8 +171,12 @@ def select(kind: str, title: str, artist: str, duration, files: list[str], tagge
     return keep
 
 
-def append(filename: str, entries: list[tuple[str, dict]]) -> int:
-    """Ajoute les entrées au .m3u sans doublon (écriture atomique). Retourne le nombre ajouté."""
+def rel_path(path: str) -> str:
+    return os.path.relpath(path, pl_dir()).replace(os.sep, "/")
+
+
+def append_entries(filename: str, entries: list[tuple[str, dict]]) -> list[str]:
+    """Ajoute les entrées au .m3u sans doublon (écriture atomique). Retourne les chemins relatifs réellement ajoutés."""
     d = pl_dir()
     path = os.path.join(d, filename)
     with _lock:
@@ -173,9 +186,9 @@ def append(filename: str, entries: list[tuple[str, dict]]) -> int:
         except FileNotFoundError:
             content = "#EXTM3U\n"
         known = {os.path.normpath(line.strip()) for line in content.splitlines() if line.strip() and not line.startswith("#")}
-        lines = []
+        lines, added = [], []
         for p, t in entries:
-            rel = os.path.relpath(p, d).replace(os.sep, "/")
+            rel = rel_path(p)
             if os.path.normpath(rel) in known:
                 continue
             known.add(os.path.normpath(rel))
@@ -183,21 +196,64 @@ def append(filename: str, entries: list[tuple[str, dict]]) -> int:
             if label:
                 lines.append(f"#EXTINF:{t.get('duration') or -1},{label}")
             lines.append(rel)
+            added.append(rel)
         if not lines:
-            return 0
+            return []
         if not content.lstrip().startswith("#EXTM3U"):
             content = "#EXTM3U\n" + content
         if not content.endswith("\n"):
             content += "\n"
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content + "\n".join(lines) + "\n")
-        os.replace(tmp, path)
+        _write(path, content + "\n".join(lines) + "\n")
+    return added
+
+
+def _write(path: str, text: str) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o666)
+    except OSError:
+        pass
+
+
+def append(filename: str, entries: list[tuple[str, dict]]) -> int:
+    return len(append_entries(filename, entries))
+
+
+def remove_entries(filename: str, rels: list[str]) -> int:
+    """Retire du .m3u ces chemins (et leur ligne #EXTINF). Ne touche à rien d'autre. Retourne le nombre retiré."""
+    path = os.path.join(pl_dir(), filename)
+    drop = {os.path.normpath(r) for r in rels}
+    with _lock:
         try:
-            os.chmod(path, 0o666)
-        except OSError:
-            pass
-    return sum(1 for line in lines if not line.startswith("#"))
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            return 0
+        out, removed = [], 0
+        for line in lines:
+            if line.strip() and not line.startswith("#") and os.path.normpath(line.strip()) in drop:
+                if out and out[-1].startswith("#EXTINF"):
+                    out.pop()
+                removed += 1
+                continue
+            out.append(line)
+        if removed:
+            _write(path, "\n".join(out) + "\n")
+    return removed
+
+
+def create_unique(name: str, shared: bool, user: dict) -> dict:
+    """Comme create(), mais « Nom (2) », « Nom (3) »… si une playlist de ce nom existe déjà."""
+    base = clean(name) or "Playlist"
+    for i in range(1, 100):
+        try:
+            return create(base if i == 1 else f"{base} ({i})", shared, user)
+        except FileExistsError:
+            continue
+    raise FileExistsError("Trop de playlists portent ce nom")
 
 
 def add_after_download(filenames: list[str], job: dict, since: float) -> str:

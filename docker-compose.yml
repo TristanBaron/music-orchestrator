@@ -10,6 +10,7 @@ services:
       YUBAL_URL: http://yubal:8000      # or http://IP_NAS:PORT if not on the same docker network
       JELLYFIN_URL: http://jellyfin:8096
       JELLYFIN_API_KEY: "change-me"     # Jellyfin Dashboard > API Key
+      # MAX_PLAYLIST_TRACKS: 500       # Max number of track in a synced playlist, 500 by default. Playlist is troncated if above this number.
 
       # --- Accounts (if JELLYFIN_URL is registered) ---
       SECRET_KEY: "change-me-long-random"  # encrypt Qobuz tokens : do not change it afterwards

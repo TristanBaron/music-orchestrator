@@ -1,8 +1,12 @@
 import asyncio
+import json
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+
+import os
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -10,15 +14,17 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, ytm
+from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, sources, syncer, ytm
 
 
 @asynccontextmanager
 async def lifespan(_app):
     db.init()
     task = asyncio.create_task(library.loop())  # index de la bibliothèque Jellyfin, rafraîchi périodiquement
+    sync_task = asyncio.create_task(syncer.loop())  # synchros de playlists arrivées à échéance
     yield
     task.cancel()
+    sync_task.cancel()
 
 
 app = FastAPI(title="Music orchestrator", lifespan=lifespan)
@@ -133,6 +139,127 @@ async def admin_set_user(uid: str, req: SharedReq, _admin: dict = Depends(auth.a
     if not db.get_user(uid):
         raise HTTPException(404, "Utilisateur inconnu")
     db.set_shared(uid, req.use_shared)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- synchronisation de playlists
+class SyncReq(BaseModel):
+    url: str
+    mode: Literal["once", "sync"] = "sync"
+    playlists: list[str] = []          # .m3u existants ; vide = nouveau .m3u au nom de la playlist source
+    new_playlist_name: str | None = None
+    shared: bool = False               # nouveau .m3u partagé ?
+    mirror: bool = False
+    frequency_hours: int = 24
+
+
+class SyncPatch(BaseModel):
+    active: bool | None = None
+    mirror: bool | None = None
+    frequency_hours: int | None = None
+
+
+def _clamp_freq(h: int) -> int:
+    return min(max(int(h), 1), 24 * 30)
+
+
+def _sync_view(row: dict, user: dict) -> dict:
+    report = json.loads(row["report"]) if row["report"] else None
+    run = syncer.RUNNING.get(row["id"])
+    return {
+        "id": row["id"], "title": row["title"], "provider": row["provider"], "provider_name": sources.PROVIDERS.get(row["provider"]),
+        "url": row["source_url"], "owner": row["owner_name"], "mine": row["owner_id"] == user["id"],
+        "targets": [os.path.splitext(t)[0] for t in json.loads(row["targets"] or "[]")],
+        "mirror": bool(row["mirror"]), "active": bool(row["active"]), "frequency_hours": row["frequency_hours"],
+        "last_run": row["last_run"], "next_run": row["next_run"] if row["active"] else None,
+        "running": run is not None,
+        "progress": {k: run[k] for k in ("phase", "done", "total", "current")} if run else None,
+        "report": report,
+    }
+
+
+def _own_sync(sid: str, user: dict) -> dict:
+    row = db.sync_get(sid)
+    if not row or not (user["is_admin"] or row["owner_id"] == user["id"]):
+        raise HTTPException(404, "Synchronisation introuvable")
+    return row
+
+
+@app.get("/api/syncs")
+async def list_syncs(user: dict = Depends(auth.current_user)):
+    rows = db.sync_list(None if user["is_admin"] else user["id"])
+    return [_sync_view(r, user) for r in rows]
+
+
+@app.post("/api/syncs", status_code=201)
+async def create_sync(req: SyncReq, user: dict = Depends(auth.current_user)):
+    if not playlists.enabled():
+        raise HTTPException(400, "Playlists désactivées (MUSIC_DIR non défini)")
+    url = await sources.resolve_short(req.url)
+    parsed = sources.parse_url(url)
+    if not parsed:
+        raise HTTPException(400, "Lien non reconnu : colle un lien de playlist Qobuz, YouTube Music, Deezer ou Spotify")
+    provider, pid = parsed
+    if db.sync_find(user["id"], provider, pid):
+        raise HTTPException(409, "Cette playlist est déjà importée (voir la liste ci-dessous)")
+    access = auth.qobuz_access(user)
+    if provider == "qobuz" and access is None:
+        raise HTTPException(403, "Pas de clé Qobuz : ajoute la tienne dans « Mon compte » pour lire une playlist Qobuz")
+    try:
+        data = await sources.fetch(provider, pid, access)
+    except Exception as e:
+        raise HTTPException(400, str(e)[:300])
+    allowed = {p["id"] for p in await asyncio.to_thread(playlists.list_for, user)}
+    if req.playlists:
+        ids = list(dict.fromkeys(req.playlists))[:10]
+        if any(i not in allowed for i in ids):
+            raise HTTPException(404, "Playlist introuvable ou non autorisée")
+    else:
+        pl = await asyncio.to_thread(playlists.create_unique, req.new_playlist_name or data["title"], req.shared, user)
+        ids = [pl["id"]]
+    once = req.mode == "once"
+    freq = _clamp_freq(req.frequency_hours)
+    sid = syncer.new_id()
+    db.sync_add({"id": sid, "owner_id": user["id"], "owner_name": user["name"], "provider": provider, "source_id": pid,
+                 "source_url": req.url.strip()[:300], "title": data["title"], "targets": json.dumps(ids),
+                 "mirror": int(req.mirror), "active": 0 if once else 1, "frequency_hours": freq,
+                 "created": time.time(), "last_run": None, "next_run": None, "status": "idle", "report": None})
+    asyncio.get_running_loop().create_task(syncer.run(sid, data))
+    return _sync_view(db.sync_get(sid), user)
+
+
+@app.post("/api/syncs/{sid}/run", status_code=202)
+async def run_sync(sid: str, user: dict = Depends(auth.current_user)):
+    _own_sync(sid, user)
+    if sid not in syncer.RUNNING:
+        asyncio.get_running_loop().create_task(syncer.run(sid))
+    return {"started": True}
+
+
+@app.patch("/api/syncs/{sid}")
+async def patch_sync(sid: str, req: SyncPatch, user: dict = Depends(auth.current_user)):
+    row = _own_sync(sid, user)
+    fields = {}
+    if req.mirror is not None:
+        fields["mirror"] = int(req.mirror)
+    if req.frequency_hours is not None:
+        fields["frequency_hours"] = _clamp_freq(req.frequency_hours)
+        if row["active"] and row["last_run"]:
+            fields["next_run"] = row["last_run"] + fields["frequency_hours"] * 3600
+    if req.active is not None:
+        fields["active"] = int(req.active)
+        fields["next_run"] = time.time() if req.active else None  # reprise : vérification immédiate
+    db.sync_update(sid, **fields)
+    return _sync_view(db.sync_get(sid), user)
+
+
+@app.delete("/api/syncs/{sid}")
+async def delete_sync(sid: str, user: dict = Depends(auth.current_user)):
+    """Arrête et oublie la synchro. Les fichiers audio et les .m3u restent tels quels."""
+    _own_sync(sid, user)
+    if sid in syncer.RUNNING:
+        syncer.RUNNING[sid]["cancel"] = True
+    db.sync_delete(sid)
     return {"ok": True}
 
 

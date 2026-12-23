@@ -18,6 +18,11 @@
   #pl-box summary { cursor:pointer; }
   #pl-list label { display:flex; gap:8px; align-items:center; padding:4px 0; }
   #pl-list { margin-top:6px; max-height:220px; overflow:auto; }
+  .sc .panel { padding:2px 10px 12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .sc .panel button, .sc .panel select { padding:7px 12px; font-size:13px; min-height:0; }
+  .sc .panel label { font-size:13px; }
+  .sc details { padding:0 10px 8px; font-size:13px; color:var(--muted); }
+  .sc progress { margin-top:4px; }
   .opts { margin:10px 0 18px; color:var(--muted); font-size:13px; }
   .row { display:flex; align-items:center; gap:12px; padding:10px; border-bottom:1px solid var(--line); }
   .row img, .row .ph { width:52px; height:52px; border-radius:6px; object-fit:cover; background:var(--panel); flex:none; }
@@ -109,6 +114,25 @@
   <div class="opts"><label><input type="checkbox" id="dups"> Afficher aussi les versions YouTube déjà disponibles sur Qobuz</label></div>
   <div id="errs"></div>
   <div id="results"></div>
+  <div id="sync-wrap" hidden>
+    <h2>Importer une playlist</h2>
+    <form id="sf">
+      <input type="search" id="surl" placeholder="Lien d'une playlist Qobuz, YouTube Music, Deezer ou Spotify" autocomplete="off">
+      <button class="primary">Importer</button>
+    </form>
+    <div class="opts" style="margin-bottom:6px">
+      <label><input type="radio" name="smode" value="sync" checked> Synchroniser</label> &nbsp;
+      <label><input type="radio" name="smode" value="once"> Téléchargement unique</label>
+      <span id="sopt-sync">
+        &nbsp;· vérifier
+        <select id="sfreq" style="padding:4px 8px;min-height:0;font-size:13px"><option value="6">toutes les 6 h</option><option value="24" selected>chaque jour</option><option value="168">chaque semaine</option></select>
+        &nbsp;<label title="Les titres retirés de la playlist source sont aussi retirés du .m3u (uniquement ceux que la synchro y a ajoutés ; jamais les fichiers audio)"><input type="checkbox" id="smirror"> miroir</label>
+      </span>
+    </div>
+    <div class="opts" id="sdest" style="margin-top:0"></div>
+    <div id="serr" class="err"></div>
+    <div id="syncs"></div>
+  </div>
   <div id="active-wrap" hidden><h2>En cours</h2><div id="jobs"></div></div>
   <h2>Historique</h2>
   <input type="search" id="hq" placeholder="Filtrer l'historique…" style="width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);margin-bottom:6px">
@@ -325,6 +349,7 @@ async function loadJobs() {
     $('#active-wrap').hidden = !running.length;
     $('#jobs').innerHTML = running.map(j => jobRow(j, false)).join('');
     if (someFinished) { loadHistory(); loadPlaylists(); }
+    loadSyncs();
   } catch (_) {}
 }
 
@@ -342,7 +367,8 @@ function showApp() {
   const q = me.qobuz.mode;
   $('#who').title = q === 'own' ? 'Qobuz : ta clé' : q === 'shared' ? 'Qobuz : clé commune' : 'Qobuz : aucune clé';
   history = []; active = new Set(); $('#results').innerHTML = ''; $('#errs').innerHTML = '';
-  $('#plbar').hidden = !me.playlists; if (me.playlists) loadPlaylists();
+  $('#plbar').hidden = !me.playlists; $('#sync-wrap').hidden = !me.playlists; syncJson = '';
+  if (me.playlists) { loadPlaylists(); loadSyncs(); }
   loadHistory(); loadJobs();
   clearInterval(timer); timer = setInterval(loadJobs, 3000);
 }
@@ -409,6 +435,7 @@ function plRender() {
   $('#pl-list').innerHTML = plList.map(p => `<label><input type="checkbox" data-id="${esc(p.id)}" ${plSel.has(p.id) ? 'checked' : ''}> ${esc(label(p))}</label>`).join('')
     || '<div class="help">Aucune playlist pour l\'instant.</div>';
   const names = plList.filter(p => plSel.has(p.id)).map(p => p.name);
+  syncDest();
   $('#pl-sum').textContent = names.length ? 'Playlists : ' + names.join(', ') : 'Playlists : aucune';
 }
 async function loadPlaylists(add) {
@@ -438,6 +465,109 @@ $('#pl-f').addEventListener('submit', async e => {
   let d = {}; try { d = await r.json(); } catch (_) {}
   if (!r.ok) { $('#pl-err').textContent = d.detail || r.status; return; }
   $('#d-pl').close(); $('#pl-box').open = true; await loadPlaylists(d.id);
+});
+
+// ---- Playlists synchronisées (import d'une playlist Qobuz / YouTube Music / Deezer / Spotify vers des .m3u)
+let syncs = [], syncJson = '', openRep = new Set();
+function syncDest() {
+  if (!$('#sdest')) return;
+  const names = plList.filter(p => plSel.has(p.id)).map(p => p.name);
+  $('#sdest').innerHTML = names.length ? 'Destination : ' + names.map(esc).join(', ') + ' <span class="help">(playlists cochées ci-dessus)</span>'
+    : 'Destination : un <b>nouveau .m3u</b> au nom de la playlist importée ' + (me && me.auth_enabled ? '<label style="margin-left:8px"><input type="checkbox" id="sshared"> partagé</label>' : '')
+      + ' <span class="help">(ou coche des playlists ci-dessus pour compléter des .m3u existants)</span>';
+}
+document.querySelectorAll('input[name=smode]').forEach(r => r.addEventListener('change', () => {
+  $('#sopt-sync').hidden = document.querySelector('input[name=smode]:checked').value !== 'sync';
+}));
+$('#sf').addEventListener('submit', async e => {
+  e.preventDefault(); $('#serr').textContent = '';
+  const url = $('#surl').value.trim(); if (!url) return;
+  const btn = $('#sf .primary'); btn.disabled = true; btn.textContent = 'Lecture…';
+  try {
+    const mode = document.querySelector('input[name=smode]:checked').value;
+    const r = await fetch('api/syncs', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+      url, mode, playlists: chosen(), mirror: $('#smirror').checked, frequency_hours: +$('#sfreq').value,
+      shared: !!($('#sshared') && $('#sshared').checked) }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || r.status);
+    $('#surl').value = ''; await loadPlaylists(); await loadSyncs(true);
+  } catch (err) { $('#serr').textContent = err.message; }
+  btn.disabled = false; btn.textContent = 'Importer';
+});
+async function loadSyncs(force) {
+  if (!me || !me.playlists) return;
+  try {
+    const r = await _fetch('api/syncs'); if (!r.ok) return;
+    const txt = await r.text();
+    if (txt === syncJson && !force) return;
+    syncJson = txt; syncs = JSON.parse(txt); renderSyncs();
+  } catch (_) {}
+}
+const FREQ = { 6:'toutes les 6 h', 24:'chaque jour', 168:'chaque semaine' };
+function syncCard(x) {
+  let status;
+  if (x.running) {
+    const p = x.progress || {};
+    status = `<span class="st-downloading">⏳ ${esc(p.phase || '')}</span>${p.total ? ` · ${p.done}/${p.total}` : ''}${p.current ? ' · ' + esc(p.current) : ''}`
+      + (p.total ? `<progress max="${p.total}" value="${p.done}"></progress>` : '');
+  } else if (x.report && x.report.error) {
+    status = `<span class="st-failed">Erreur : ${esc(x.report.error)}</span> · ${fmtDate(x.report.finished)}`;
+  } else if (x.report) {
+    const r = x.report;
+    status = `Dernière synchro ${fmtDate(r.finished)} : ${r.total} titres · ${r.present} déjà présents · <span class="st-completed">${r.downloaded} téléchargés</span>`
+      + (r.missing.length ? ` · <span class="warnt">${r.missing.length} introuvables</span>` : '') + (r.failed.length ? ` · <span class="st-failed">${r.failed.length} en échec</span>` : '')
+      + (r.removed ? ` · ${r.removed} retirés` : '');
+  } else status = 'En attente…';
+  const next = x.running ? '' : x.active ? `<div class="sub">${x.next_run ? 'Prochaine vérification : ' + fmtDate(x.next_run) : ''}</div>`
+    : '<div class="sub">Synchronisation arrêtée (téléchargement unique)</div>';
+  const rep = x.report, lists = rep && !x.running ? [
+    rep.warnings && rep.warnings.length ? rep.warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('') : '',
+    rep.missing.length ? `<div><b>Introuvables</b> (ni sur Qobuz ni sur YouTube Music) :<br>${rep.missing.map(m => esc(m.artist + ' — ' + m.title)).join('<br>')}</div>` : '',
+    rep.failed.length ? `<div style="margin-top:6px"><b>En échec</b> (réessayés à la prochaine synchro) :<br>${rep.failed.map(m => esc(m.artist + ' — ' + m.title + ' : ' + m.error)).join('<br>')}</div>` : ''].join('') : '';
+  const freqOpts = [6, 24, 168].includes(x.frequency_hours) ? [6, 24, 168] : [x.frequency_hours, 6, 24, 168];
+  return `<div class="item sc" data-id="${esc(x.id)}">
+    <div class="row"><div class="meta">
+      <div class="title">${esc(x.title)}</div>
+      <div class="sub"><span class="badge ${x.provider === 'qobuz' ? 'qobuz' : x.provider === 'ytmusic' ? 'ytmusic' : 'part'}">${esc(x.provider_name)}</span><span class="txt">→ ${x.targets.map(esc).join(', ')}${!x.mine ? ' · 👤 ' + esc(x.owner) : ''}</span></div>
+      <div class="sub" style="display:block;white-space:normal">${status}</div>${next}
+    </div></div>
+    ${lists ? `<details data-id="${esc(x.id)}" ${openRep.has(x.id) ? 'open' : ''}><summary>Détails</summary>${lists}</details>` : ''}
+    <div class="panel">
+      <button data-a="run" ${x.running ? 'disabled' : ''}>Synchroniser maintenant</button>
+      <button data-a="toggle" class="${x.active ? '' : 'primary'}">${x.active ? 'Arrêter la synchro' : 'Activer la synchro'}</button>
+      ${x.active ? `<select data-a="freq">${freqOpts.map(h => `<option value="${h}" ${h === x.frequency_hours ? 'selected' : ''}>${FREQ[h] || 'toutes les ' + h + ' h'}</option>`).join('')}</select>` : ''}
+      <label class="help"><input type="checkbox" data-a="mirror" ${x.mirror ? 'checked' : ''}> miroir</label>
+      <button data-a="del" class="ghost">Supprimer</button>
+    </div></div>`;
+}
+function renderSyncs() {
+  $('#syncs').innerHTML = syncs.map(syncCard).join('');
+}
+$('#syncs').addEventListener('toggle', e => {
+  const d = e.target.closest('details[data-id]'); if (d) d.open ? openRep.add(d.dataset.id) : openRep.delete(d.dataset.id);
+}, true);
+async function syncCall(id, method, path, body) {
+  const r = await _fetch('api/syncs/' + id + (path || ''), { method, headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); $('#serr').textContent = d.detail || r.status; }
+  await loadSyncs(true);
+}
+$('#syncs').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-a]'); if (!b) return;
+  const id = b.closest('.sc').dataset.id, x = syncs.find(s => s.id === id), a = b.dataset.a;
+  if (a === 'run') syncCall(id, 'POST', '/run');
+  else if (a === 'toggle') syncCall(id, 'PATCH', '', { active: !x.active });
+  else if (a === 'del') {
+    if (b.dataset.armed !== '1') {
+      b.dataset.armed = '1'; b.textContent = 'Confirmer ? (fichiers et .m3u conservés)'; b.classList.add('warn');
+      setTimeout(() => { if (b.isConnected && b.dataset.armed === '1') { b.dataset.armed = ''; b.textContent = 'Supprimer'; b.classList.remove('warn'); } }, 4000);
+    } else syncCall(id, 'DELETE');
+  }
+});
+$('#syncs').addEventListener('change', e => {
+  const t = e.target.closest('[data-a]'); if (!t) return;
+  const id = t.closest('.sc').dataset.id;
+  if (t.dataset.a === 'freq') syncCall(id, 'PATCH', '', { frequency_hours: +t.value });
+  else if (t.dataset.a === 'mirror') syncCall(id, 'PATCH', '', { mirror: t.checked });
 });
 
 boot();

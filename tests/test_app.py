@@ -686,3 +686,305 @@ def test_playlist_endpoints_and_download_authorisation(authed, music, monkeypatc
     login(authed, "bob", "x")
     assert authed.post("/api/download", json={**body, "playlists": ["alice - Privée.m3u"]}).status_code == 404
     assert authed.post("/api/download", json={**body, "playlists": ["../x.m3u"]}).status_code == 404
+
+
+# ---------------- Synchronisation de playlists ----------------
+import json as _json
+from app import libindex, sources, syncer
+
+
+def test_parse_playlist_urls():
+    p = sources.parse_url
+    assert p("https://www.deezer.com/fr/playlist/1313621735") == ("deezer", "1313621735")
+    assert p("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc") == ("spotify", "37i9dQZF1DXcBWIGoYBM5M")
+    assert p("https://open.spotify.com/intl-fr/playlist/37i9dQZF1DXcBWIGoYBM5M") == ("spotify", "37i9dQZF1DXcBWIGoYBM5M")
+    assert p("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M") == ("spotify", "37i9dQZF1DXcBWIGoYBM5M")
+    assert p("https://music.youtube.com/playlist?list=PLabcdefghijklmnop&si=x") == ("ytmusic", "PLabcdefghijklmnop")
+    assert p("https://www.youtube.com/playlist?list=PLabcdefghijklmnop") == ("ytmusic", "PLabcdefghijklmnop")
+    assert p("https://open.qobuz.com/playlist/1234567") == ("qobuz", "1234567")
+    assert p("https://www.qobuz.com/fr-fr/playlists/best-of/987654") == ("qobuz", "987654")
+    assert p("https://evil.example/playlist/123") is None and p("n'importe quoi") is None
+    assert p("https://deezer.com.evil.example/playlist/1") is None
+
+
+def test_deezer_playlist_paginates(monkeypatch):
+    async def fake_get(path, params=None):
+        if path == "/playlist/42":
+            return {"title": "Ma liste"}
+        i = (params or {}).get("index", 0)
+        if i == 0:
+            return {"data": [{"id": 1, "title": "A", "duration": 100, "artist": {"name": "X"}}], "next": "n"}
+        return {"data": [{"id": 2, "title": "B", "duration": 200, "artist": {"name": "Y"}},
+                         {"id": 1, "title": "A", "duration": 100, "artist": {"name": "X"}}]}
+    monkeypatch.setattr(sources.deezer, "_get", fake_get)
+    r = asyncio.run(sources.fetch("deezer", "42"))
+    assert r["title"] == "Ma liste" and [t["ref"] for t in r["tracks"]] == ["deezer:1", "deezer:2"]  # doublon retiré
+
+
+def test_deezer_playlist_truncation_is_reported(monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "MAX_PLAYLIST_TRACKS", 2)
+
+    async def fake_get(path, params=None):
+        if path == "/playlist/7":
+            return {"title": "Grosse", "nb_tracks": 5}
+        i = (params or {}).get("index", 0)
+        return {"data": [{"id": i + k, "title": f"T{i + k}", "duration": 1, "artist": {"name": "X"}} for k in range(3)], "next": "n"}
+    monkeypatch.setattr(sources.deezer, "_get", fake_get)
+    r = asyncio.run(sources.fetch("deezer", "7"))
+    assert len(r["tracks"]) == 2 and r["truncated"] is True
+
+
+def test_spotify_embed_parsing_and_errors():
+    data = {"props": {"pageProps": {"state": {"data": {"entity": {"name": "Road Trip", "trackList": [
+        {"uri": "spotify:track:aaa", "title": "Creep", "subtitle": "Radiohead", "duration": 238000},
+        {"uri": "spotify:track:bbb", "title": "Intro", "subtitle": "A,\u00a0B", "duration": None}]}}}}}}
+    html = f'<html><script id="__NEXT_DATA__" type="application/json">{_json.dumps(data)}</script></html>'
+    r = sources.parse_spotify_embed(html, "pid")
+    assert r["title"] == "Road Trip" and r["tracks"][0] == {"ref": "spotify:aaa", "title": "Creep", "artist": "Radiohead", "duration": 238}
+    assert r["tracks"][1]["artist"] == "A, B" and r["tracks"][1]["duration"] is None and not r["truncated"]
+    with pytest.raises(RuntimeError):
+        sources.parse_spotify_embed("<html>rien</html>", "pid")
+
+
+def test_ytmusic_and_qobuz_sources(monkeypatch):
+    class FakeYT:
+        def get_playlist(self, pid, limit=None):
+            return {"title": "Mix YT", "tracks": [
+                {"videoId": "v1", "title": "Creep", "artists": [{"name": "Radiohead"}], "duration_seconds": 238},
+                {"videoId": None, "title": "Supprimée", "artists": []}]}
+    monkeypatch.setattr(sources.ytm, "_get", lambda: FakeYT())
+    r = asyncio.run(sources.fetch("ytmusic", "PLxxxxxxxxxxxx"))
+    assert [t["video_id"] for t in r["tracks"]] == ["v1"] and r["tracks"][0]["artist"] == "Radiohead"
+
+    async def fake_pl(pid, access):
+        return {"name": "Q list", "tracks": [{"id": "9", "title": "Creep", "artist": "Radiohead", "duration": 238}]}
+    monkeypatch.setattr(sources.qobuz, "fetch_playlist", fake_pl)
+    r = asyncio.run(sources.fetch("qobuz", "123", None))
+    assert r["tracks"][0]["qobuz_id"] == "9" and r["title"] == "Q list"
+    monkeypatch.setattr(sources.qobuz, "fetch_playlist", lambda pid, access: asyncio.sleep(0, {"name": "", "tracks": []}))
+    with pytest.raises(RuntimeError):
+        asyncio.run(sources.fetch("qobuz", "123", None))
+
+
+def test_library_index_find_and_incremental(music, monkeypatch):
+    libindex.reset()
+    a = _audio(music, "Radiohead/Pablo Honey/02 - Creep.flac")
+    b = _audio(music, "Autre/X/01.flac")
+    tags = {a: {"title": "Creep", "artist": "Radiohead", "album": "Pablo Honey", "albumartist": "Radiohead", "duration": 238},
+            b: {"title": "Creep", "artist": "Autre Groupe", "album": "X", "albumartist": "Autre Groupe", "duration": 200}}
+    calls = []
+    tagger = lambda p: calls.append(p) or tags[p]
+    assert libindex.scan(tagger=tagger)["indexed"] == 2
+    path, t = libindex.find("Creep (Remastered)", "Radiohead", 239)
+    assert path == a and t["artist"] == "Radiohead"
+    assert libindex.find("Creep", "Quelqu'un d'autre", None) is None
+    calls.clear()
+    assert libindex.scan(tagger=tagger)["indexed"] == 0 and calls == []   # rien de relu
+    os.remove(b)
+    assert libindex.scan(tagger=tagger)["removed"] == 1
+    libindex.reset()
+
+
+def _fake_world(music, monkeypatch, qobuz_has=("Creep",), yt_has=("Karma Police",)):
+    """Qobuz / YouTube / yubal simulés : un « téléchargement » crée un fichier audio dans la bibliothèque."""
+    from app import playlists as pl
+    libindex.reset()
+    made = {}
+
+    def tagger(p):
+        return made.get(p) or {}
+    monkeypatch.setattr(pl, "read_tags", tagger)
+    downloads = []
+
+    async def qsearch(query, kind, lim, access=None):
+        return [{"source": "qobuz", "type": "track", "id": "q-" + t, "title": t, "artist": "Radiohead", "duration": 200}
+                for t in qobuz_has if t.lower() in query.lower()]
+
+    def qdl(url, access=None):
+        title = url.rsplit("q-", 1)[-1]
+        p = _audio(music, f"Radiohead/Q/{title}.flac")
+        made[p] = {"title": title, "artist": "Radiohead", "album": "Q", "albumartist": "Radiohead", "duration": 200}
+        downloads.append(("qobuz", title))
+        return True, "ok"
+
+    async def ysearch(query, kind, lim):
+        return [{"source": "ytmusic", "type": "track", "id": "yt-" + t, "title": t, "artist": "Radiohead", "duration": 200}
+                for t in yt_has if t.lower() in query.lower()]
+
+    async def yubal(job, req):
+        title = req["id"][3:]
+        p = _audio(music, f"Radiohead/Y/{title}.opus")
+        made[p] = {"title": title, "artist": "Radiohead", "album": "Y", "albumartist": "Radiohead", "duration": 200}
+        downloads.append(("yubal", title))
+        job["status"] = "completed"
+    monkeypatch.setattr(syncer.qobuz, "search", qsearch)
+    monkeypatch.setattr(syncer.qobuz, "run_download", qdl)
+    monkeypatch.setattr(syncer.ytm, "search", ysearch)
+    monkeypatch.setattr(syncer.jobs, "_run_yubal", yubal)
+    monkeypatch.setattr(syncer.jellyfin, "schedule_refresh", lambda: None)
+    return downloads
+
+
+def _mk_sync(music, mirror=False, targets=None, provider="deezer", active=1, shared=True):
+    from app import playlists as pl
+    user = {"id": "ida", "name": "alice", "is_admin": 0, "use_shared": 1}
+    db.upsert_user("ida", "alice", False)
+    db.set_shared("ida", shared)  # accès à la clé Qobuz commune ?
+    target = pl.create("Import", False, user)["id"]
+    sid = syncer.new_id()
+    db.sync_add({"id": sid, "owner_id": "ida", "owner_name": "alice", "provider": provider, "source_id": "1",
+                 "source_url": "u", "title": "T", "targets": _json.dumps(targets or [target]), "mirror": int(mirror),
+                 "active": active, "frequency_hours": 24, "created": time.time(), "status": "idle"})
+    return sid, target
+
+
+def _src(*titles, truncated=False):
+    return {"title": "Ma liste", "provider": "deezer", "source_id": "1", "truncated": truncated,
+            "tracks": [{"ref": f"deezer:{t}", "title": t, "artist": "Radiohead", "duration": 200} for t in titles]}
+
+
+from app import db as db  # noqa: E402  (utilisé par les helpers ci-dessus)
+
+
+def test_sync_downloads_falls_back_and_writes_m3u(music, monkeypatch):
+    dl = _fake_world(music, monkeypatch)
+    sid, target = _mk_sync(music)
+    old = _audio(music, "Radiohead/Deja/Exists.flac")  # déjà dans la bibliothèque
+    monkeypatch.setattr(syncer.playlists, "read_tags", lambda p: {
+        "title": "Exists", "artist": "Radiohead", "album": "Deja", "albumartist": "Radiohead", "duration": 200}
+        if p == old else {"title": os.path.splitext(os.path.basename(p))[0], "artist": "Radiohead", "album": "A",
+                          "albumartist": "Radiohead", "duration": 200})
+    asyncio.run(syncer.run(sid, _src("Creep", "Exists", "Karma Police", "Introuvable")))
+    rep = _json.loads(db.sync_get(sid)["report"])
+    assert dl == [("qobuz", "Creep"), ("yubal", "Karma Police")]          # Qobuz d'abord, sinon YouTube
+    assert (rep["total"], rep["present"], rep["downloaded"], rep["added"]) == (4, 1, 2, 3), str(rep)
+    assert [m["title"] for m in rep["missing"]] == ["Introuvable"] and rep["error"] is None
+    m3u = (music / "_Playlists" / target).read_text().splitlines()
+    paths = [l for l in m3u if not l.startswith("#")]
+    assert paths == ["../Radiohead/Q/Creep.flac", "../Radiohead/Deja/Exists.flac", "../Radiohead/Y/Karma Police.opus"]  # ordre de la source
+    row = db.sync_get(sid)
+    assert row["status"] == "idle" and row["next_run"] > time.time() + 23 * 3600  # prochaine vérification dans 24 h
+    # seconde passe : rien n'est re-téléchargé, le titre manquant est réessayé
+    dl.clear()
+    asyncio.run(syncer.run(sid, _src("Creep", "Exists", "Karma Police", "Introuvable")))
+    rep = _json.loads(db.sync_get(sid)["report"])
+    assert dl == [] and rep["downloaded"] == 0 and rep["present"] == 3 and rep["added"] == 0
+    libindex.reset()
+
+
+def test_sync_mirror_only_removes_what_it_added(music, monkeypatch):
+    _fake_world(music, monkeypatch, qobuz_has=("A", "B"))
+    sid, target = _mk_sync(music, mirror=True)
+    asyncio.run(syncer.run(sid, _src("A", "B")))
+    manual = _audio(music, "Perso/Manuel.flac")
+    from app import playlists as pl
+    pl.append(target, [(manual, {"title": "Manuel", "artist": "Moi", "duration": 1})])   # ajouté à la main
+    asyncio.run(syncer.run(sid, _src("A")))                                               # B a quitté la source
+    paths = [l for l in (music / "_Playlists" / target).read_text().splitlines() if not l.startswith("#")]
+    assert paths == ["../Radiohead/Q/A.flac", "../Perso/Manuel.flac"]
+    text = (music / "_Playlists" / target).read_text()
+    assert "Radiohead - B" not in text                                                    # son #EXTINF est parti aussi
+    rep = _json.loads(db.sync_get(sid)["report"])
+    assert rep["removed"] == 1
+    libindex.reset()
+
+
+def test_sync_without_mirror_keeps_removed_tracks(music, monkeypatch):
+    _fake_world(music, monkeypatch, qobuz_has=("A", "B"))
+    sid, target = _mk_sync(music, mirror=False)
+    asyncio.run(syncer.run(sid, _src("A", "B")))
+    asyncio.run(syncer.run(sid, _src("A")))
+    assert "../Radiohead/Q/B.flac" in (music / "_Playlists" / target).read_text()
+    libindex.reset()
+
+
+def test_sync_missing_target_and_errors(music, monkeypatch):
+    _fake_world(music, monkeypatch)
+    sid, _t = _mk_sync(music, targets=["supprimée.m3u"])
+    asyncio.run(syncer.run(sid, _src("Creep")))
+    rep = _json.loads(db.sync_get(sid)["report"])
+    assert "cible" in rep["error"] and rep["downloaded"] == 0
+
+    async def boom(provider, pid, access=None):
+        raise RuntimeError("Deezer : erreur HTTP 500")
+    monkeypatch.setattr(syncer.sources, "fetch", boom)
+    asyncio.run(syncer.run(sid))
+    assert "500" in _json.loads(db.sync_get(sid)["report"])["error"] and db.sync_get(sid)["status"] == "idle"
+    libindex.reset()
+
+
+def test_sync_without_qobuz_access_uses_youtube(music, monkeypatch):
+    dl = _fake_world(music, monkeypatch, qobuz_has=("Creep",), yt_has=("Creep",))
+    sid, _t = _mk_sync(music, shared=False)  # ni clé perso, ni clé commune
+    asyncio.run(syncer.run(sid, _src("Creep")))
+    assert dl == [("yubal", "Creep")]
+    libindex.reset()
+
+
+def test_due_syncs_and_restart_marks_idle(music):
+    sid, _t = _mk_sync(music)
+    db.sync_update(sid, next_run=time.time() - 5)
+    assert [s["id"] for s in db.sync_due(time.time())] == [sid]
+    db.sync_update(sid, status="running")
+    assert db.sync_due(time.time()) == []
+    db.init()  # redémarrage
+    assert db.sync_get(sid)["status"] == "idle"
+    db.sync_update(sid, active=0)
+    assert db.sync_due(time.time() + 99999) == []
+
+
+def test_sync_api_lifecycle_and_permissions(authed, music, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "MUSIC_DIR", str(music))
+    started = []
+
+    async def fake_run(sid, preloaded=None):
+        started.append(sid)
+    monkeypatch.setattr(syncer, "run", fake_run)
+
+    async def fake_fetch(provider, pid, access=None):
+        return {"title": "Road: Trip", "tracks": [{"ref": "d:1", "title": "A", "artist": "X", "duration": 1}],
+                "provider": provider, "source_id": pid, "truncated": False}
+    monkeypatch.setattr(main.sources, "fetch", fake_fetch)
+    login(authed, "alice", "pw1")
+    bad = authed.post("/api/syncs", json={"url": "https://exemple.fr/x"})
+    assert bad.status_code == 400
+    r = authed.post("/api/syncs", json={"url": "https://www.deezer.com/fr/playlist/42", "mode": "sync", "frequency_hours": 6})
+    assert r.status_code == 201
+    s = r.json()
+    assert s["targets"] == ["alice - Road Trip"] and s["active"] and s["frequency_hours"] == 6 and started == [s["id"]]
+    assert (music / "_Playlists" / "alice - Road Trip.m3u").exists()               # nouveau m3u créé
+    assert authed.post("/api/syncs", json={"url": "https://www.deezer.com/playlist/42"}).status_code == 409
+    # téléchargement unique vers un m3u existant
+    pid = authed.post("/api/playlists", json={"name": "Existante", "shared": True}).json()["id"]
+    r2 = authed.post("/api/syncs", json={"url": "https://www.deezer.com/playlist/43", "mode": "once", "playlists": [pid]})
+    assert r2.json()["active"] is False and r2.json()["targets"] == ["Existante"]
+    assert authed.post("/api/syncs", json={"url": "https://www.deezer.com/playlist/44", "playlists": ["../x.m3u"]}).status_code == 404
+    # reprendre / mettre en pause / miroir / fréquence
+    one = r2.json()["id"]
+    p = authed.patch(f"/api/syncs/{one}", json={"active": True, "mirror": True, "frequency_hours": 168}).json()
+    assert p["active"] and p["mirror"] and p["frequency_hours"] == 168 and p["next_run"] is not None
+    assert authed.patch(f"/api/syncs/{one}", json={"active": False}).json()["active"] is False
+    assert authed.post(f"/api/syncs/{one}/run").status_code == 202
+    assert len(authed.get("/api/syncs").json()) == 2
+    # un autre utilisateur ne la voit pas ; l'admin si
+    authed.post("/api/logout")
+    login(authed, "root", "pw2")
+    assert len(authed.get("/api/syncs").json()) == 2
+    authed.post("/api/logout")
+    from app import auth as a
+
+    orig = a.jellyfin_login
+
+    async def fb(u, p, ip):
+        return {"id": "idb", "name": "bob", "is_admin": False} if u == "bob" else await orig(u, p, ip)
+    monkeypatch.setattr(a, "jellyfin_login", fb)
+    login(authed, "bob", "x")
+    assert authed.get("/api/syncs").json() == []
+    assert authed.delete(f"/api/syncs/{one}").status_code == 404
+    authed.post("/api/logout")
+    login(authed, "root", "pw2")  # root = admin : peut supprimer
+    assert authed.delete(f"/api/syncs/{one}").status_code == 200
+    assert len(authed.get("/api/syncs").json()) == 1
+    assert (music / "_Playlists" / "Existante.m3u").exists()                     # les playlists restent
