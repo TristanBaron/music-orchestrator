@@ -70,15 +70,16 @@ async def _deezer(pid: str) -> dict:
 # ------------------------------------------------------------------ YouTube Music (ytmusicapi)
 def _ytm_sync(pid: str) -> dict:
     data = ytm._get().get_playlist(pid, limit=config.MAX_PLAYLIST_TRACKS)
+    items = data.get("tracks") or []
     tracks = []
-    for t in data.get("tracks") or []:
+    for t in items:
         if not t.get("videoId") or t.get("isAvailable") is False:
             continue
         artists = ", ".join(a["name"] for a in (t.get("artists") or []) if a.get("name"))
         tracks.append({"ref": f"yt:{t['videoId']}", "title": t.get("title", ""), "artist": artists,
                        "duration": t.get("duration_seconds"), "video_id": t["videoId"]})
     return {"title": data.get("title") or f"YouTube Music {pid}", "tracks": tracks,
-            "truncated": len(tracks) >= config.MAX_PLAYLIST_TRACKS}
+            "truncated": len(items) >= config.MAX_PLAYLIST_TRACKS}  # titres indisponibles compris : ils comptent dans la limite
 
 
 async def _ytmusic(pid: str) -> dict:
@@ -136,7 +137,7 @@ def parse_spotify_embed(html: str, pid: str) -> dict:
                        "duration": round(ms / 1000) if isinstance(ms, (int, float)) else None})
     name = entity.get("name") or entity.get("title") or f"Spotify {pid}"
     # La page d'intégration est limitée (~100 titres) : on prévient plutôt que de synchroniser une playlist tronquée en silence.
-    return {"title": str(name), "tracks": tracks, "truncated": len(tracks) >= 100}
+    return {"title": str(name), "tracks": tracks, "truncated": len(track_list) >= 100}
 
 
 async def _spotify(pid: str) -> dict:

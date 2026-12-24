@@ -7,7 +7,7 @@ Quand un téléchargement se termine, un scan Jellyfin est déclenché (regroup�
 1. Dans Jellyfin : Tableau de bord > Clés API > créer une clé. La mettre dans `JELLYFIN_API_KEY`.
 2. Éditer `docker-compose.yml` : nom du conteneur qobuz-dl, URL de yubal, URL de Jellyfin.
    Les conteneurs doivent partager un réseau docker (sinon mettre les IP du NAS).
-3. `docker compose up -d --build` puis ouvrir `http://IP_NAS:8099`.
+3. `docker compose up -d` puis ouvrir `http://IP_NAS:8099`.
 4. Plugin Custom Tabs dans Jellyfin : créer un onglet avec
    ```html
    <iframe src="http://IP_NAS:8099" style="position:absolute;left:0;width:100%;height:calc(100dvh - 100px);border:0"
@@ -36,7 +36,7 @@ La page a deux adresses : `/#recherche` et `/#synchro`. La seconde peut servir �
 - `GET /api/jobs`
 
 Réglage du matching : `MATCH_THRESHOLD` (0.85 par défaut). Plus bas = plus de titres envoyés à Qobuz.
-Tests : `pytest tests`.
+Tests, depuis la racine du projet : `pip install -r requirements.txt` puis `python -m pytest tests` (Windows : `py -m pytest tests`).
 
 
 ## Comptes utilisateurs
@@ -92,7 +92,8 @@ Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un bouton « Ajo
 - Fichiers dans `MUSIC_DIR/_Playlists`, chemins **relatifs** (`../Artiste/Album/01.flac`), lisibles par Jellyfin et Navidrome.
 - Perso : `alice - Road trip.m3u` (alice et les admins) ; partagée : `Road trip.m3u` (tous). Un `.m3u` déjà présent est traité comme partagé.
 - Les nouveaux fichiers sont repérés par date puis filtrés par leurs tags (mutagen) : un autre téléchargement simultané n'est pas ajouté.
-- Un titre déjà présent (qobuz-dl l'ignore) n'est pas ajouté : aucun nouveau fichier n'apparaît.
+- Un **titre** déjà dans la bibliothèque est ajouté sans être téléchargé à nouveau : le fichier existant est retrouvé par ses tags, comme pour les synchros. Pour le re-télécharger, décocher les playlists. La première recherche lit les tags de toute la bibliothèque et peut être longue.
+- Un **album** déjà présent (qobuz-dl l'ignore) n'est pas ajouté : aucun nouveau fichier n'apparaît.
 
 
 ## Synchronisation de playlists
@@ -102,6 +103,6 @@ Page « Synchronisation » : colle un lien de playlist **Qobuz, YouTube Music, D
 - **Destination** : un nouveau `.m3u` au nom de la playlist, ou des playlists existantes choisies avec le bouton « Vers : … ».
 - **Une seule fois** ou **Garder synchronisée** (vérification toutes les 6 h / chaque jour / chaque semaine, modifiable ensuite). On peut mettre en pause, reprendre ou supprimer une synchro à tout moment ; supprimer ne touche ni aux fichiers audio ni aux `.m3u`.
 - Pour chaque titre : déjà dans la bibliothèque (index des tags, mis à jour automatiquement) → sinon Qobuz → sinon YouTube Music (yubal). Les titres introuvables sont listés dans « Voir les problèmes » et réessayés à chaque synchro.
-- **Retirer les titres supprimés de la source** (miroir, option par synchro) : retire du `.m3u` les titres supprimés de la source, mais uniquement ceux que la synchro y avait ajoutés. Jamais les fichiers audio, jamais tes ajouts manuels.
+- **Retirer les titres supprimés de la source** (miroir, option par synchro) : retire du `.m3u` les titres supprimés de la source, mais uniquement ceux que la synchro y avait ajoutés. Jamais les fichiers audio, jamais tes ajouts manuels. Si la playlist dépasse la limite de lecture (voir plus bas), rien n'est retiré : un titre non lu n'est pas forcément supprimé.
 - **Titres téléchargés** : historique propre aux synchros, en bas de la page, filtrable par playlist (bouton « Historique » de chaque carte). Il est séparé de l'historique des téléchargements manuels, commence avec cette version et survit à la suppression d'une synchro.
 - Limites : 500 titres par playlist ; Spotify passe par la page d'intégration publique (non officielle, ~100 titres max, peut changer) ; playlists privées non lisibles.

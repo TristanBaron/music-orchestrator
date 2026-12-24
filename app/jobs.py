@@ -5,9 +5,10 @@ import uuid
 
 import httpx
 
-from . import config, db, jellyfin, matching, playlists, qobuz, ytm
+from . import config, db, jellyfin, libindex, matching, playlists, qobuz, ytm
 
 JOBS: dict[str, dict] = {}
+_index_lock = asyncio.Lock()          # une seule lecture de la bibliothèque à la fois (la première peut être longue)
 _locks: dict[str, asyncio.Lock] = {}  # un seul qobuz-dl à la fois PAR compte Qobuz (rate limit + base de suivi)
 
 
@@ -44,8 +45,34 @@ def submit(req: dict, user: dict, access: dict | None) -> dict:
     """access : compte Qobuz de l'utilisateur (voir auth.qobuz_access), None = pas de Qobuz (YouTube/yubal seulement)."""
     job = _new(req, user)
     runner = _run_qobuz if req["source"] == "qobuz" else _run_ytmusic
-    asyncio.get_running_loop().create_task(_guard(job, runner(job, req, access)))
+    asyncio.get_running_loop().create_task(_guard(job, _run(job, req, access, runner)))
     return job
+
+
+async def _run(job: dict, req: dict, access: dict | None, runner) -> None:
+    if not await _use_owned(job, req):
+        await runner(job, req, access)
+
+
+async def _use_owned(job: dict, req: dict, rescan: bool = True) -> bool:
+    """Titre destiné à une playlist et déjà dans la bibliothèque : on garde le fichier existant, sans télécharger
+    (qobuz-dl ignorerait ce titre et rien ne serait ajouté). Sans playlist choisie, un re-téléchargement reste possible."""
+    if req["type"] != "track" or not job["playlist_files"]:
+        return False
+    wanted = (req.get("title", ""), req.get("artist", ""), req.get("duration"))
+    try:
+        async with _index_lock:
+            hit = await asyncio.to_thread(libindex.find, *wanted)
+            if not hit and rescan:  # index peut-être en retard sur le disque
+                await asyncio.to_thread(libindex.scan)
+                hit = await asyncio.to_thread(libindex.find, *wanted)
+    except Exception:
+        return False  # index illisible : téléchargement normal
+    if not hit:
+        return False
+    job.update(status="completed", progress=1.0, note="Déjà dans la bibliothèque, rien téléchargé")
+    job["owned_file"] = hit
+    return True
 
 
 async def _guard(job: dict, coro):
@@ -53,9 +80,13 @@ async def _guard(job: dict, coro):
         await coro
     except Exception as e:
         job.update(status="failed", detail=str(e)[:400])
+    owned = job.pop("owned_file", None)
     if job["status"] == "completed" and job.get("playlist_files"):
-        try:  # marge de 3 s : horloge / horodatage des fichiers
-            note = await asyncio.to_thread(playlists.add_after_download, job["playlist_files"], job, job["created"] - 3)
+        try:
+            if owned:
+                note = await asyncio.to_thread(playlists.add_to, job["playlist_files"], [owned])
+            else:  # marge de 3 s : horloge / horodatage des fichiers
+                note = await asyncio.to_thread(playlists.add_after_download, job["playlist_files"], job, job["created"] - 3)
         except Exception as e:  # la playlist ne doit jamais faire échouer un téléchargement réussi
             note = f"Playlist : échec ({str(e)[:80]})"
         job["note"] = f"{job['note']} · {note}" if job["note"] else note
@@ -83,6 +114,9 @@ async def _run_ytmusic(job: dict, req: dict, access: dict | None):
                  "duration": req.get("duration"), "type": req["type"]}
         best = max(cands, key=lambda c: matching.score(probe, c), default=None)
         if best and matching.score(probe, best) >= config.MATCH_THRESHOLD:
+            # Titre possédé sous le nom que lui donne Qobuz (la bibliothèque vient d'être relue)
+            if await _use_owned(job, {**req, **{k: best.get(k) for k in ("title", "artist", "duration")}}, rescan=False):
+                return
             job.update(source="qobuz", note="Trouvé sur Qobuz, téléchargé en qualité Qobuz")
             return await _run_qobuz(job, {**req, "id": best["id"], "source": "qobuz"}, access)
     except Exception:

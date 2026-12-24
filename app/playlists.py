@@ -263,6 +263,11 @@ def add_after_download(filenames: list[str], job: dict, since: float) -> str:
     picked = select(job["type"], job.get("title", ""), job.get("artist", ""), job.get("duration"), files)
     if not picked:
         return "Playlists : aucun nouveau fichier reconnu (déjà présent ?), rien ajouté"
+    return add_to(filenames, picked)
+
+
+def add_to(filenames: list[str], picked: list[tuple[str, dict]]) -> str:
+    """Ajoute ces fichiers à chaque playlist. Retourne la note à afficher dans l'historique."""
     parts = []
     for fn in filenames:
         meta = db.get_playlist(fn)

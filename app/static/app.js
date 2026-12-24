@@ -144,9 +144,11 @@ async function doSearch() {
 $('#f').addEventListener('submit', e => { e.preventDefault(); doSearch(); });
 document.querySelectorAll('input[name=type]').forEach(r => r.addEventListener('change', doSearch));
 
+// Titre possédé + playlist cochée : le fichier existant rejoint la playlist, sans nouveau téléchargement
+const addsOwned = r => isOwned(r) && r.type === 'track' && sel.dl.size > 0;
 function dlButton(r, i) {
   const j = r.job;
-  const [label, off] = !j ? [isOwned(r) ? 'Re-télécharger' : 'Télécharger', false]
+  const [label, off] = !j ? [addsOwned(r) ? 'Ajouter à la playlist' : isOwned(r) ? 'Re-télécharger' : 'Télécharger', false]
     : j === 'completed' ? ['Terminé', true] : j === 'failed' ? ['Réessayer', false] : j === 'downloading' ? ['En cours…', true] : ['Demandé', true];
   return `<button data-act="dl" data-i="${i}" class="${j || isOwned(r) ? '' : 'primary'}" ${off ? 'disabled' : ''}>${icon(j === 'completed' ? 'check' : 'down')}${label}</button>`;
 }
@@ -175,6 +177,9 @@ function setJob(r, status) {  // met à jour le bouton du résultat sans redessi
   const i = visible.indexOf(r), b = i >= 0 && $(`#results button[data-act=dl][data-i="${i}"]`);
   if (b) b.outerHTML = dlButton(r, i);
 }
+function dlRefresh() {  // le libellé dépend des playlists cochées
+  visible.forEach((r, i) => { const b = !r.job && $(`#results button[data-act=dl][data-i="${i}"]`); if (b) b.outerHTML = dlButton(r, i); });
+}
 $('#dups').addEventListener('change', render);
 $('#results').addEventListener('click', e => {
   const b = e.target.closest('button[data-act]'); if (!b) return;
@@ -191,7 +196,7 @@ function armed(b, label) {
   return false;
 }
 async function download(b, r) {
-  if (isOwned(r) && !r.job && !armed(b, 'Confirmer ?')) return;
+  if (isOwned(r) && !addsOwned(r) && !r.job && !armed(b, 'Confirmer ?')) return;
   setJob(r, 'queued'); $('#errs').innerHTML = '';
   try {
     const j = await getJSON('api/download', send('POST', { source:r.source, type:r.type, id:r.id, title:r.title, artist:r.artist, duration:r.duration, playlists:[...sel.dl] }));
@@ -430,7 +435,7 @@ $('#pick-ok').addEventListener('click', () => $('#d-pick').close());
 $('#pick-list').addEventListener('change', e => {
   const c = e.target.closest('input[data-id]'); if (!c) return;
   c.checked ? sel[picking].add(c.dataset.id) : sel[picking].delete(c.dataset.id);
-  local.set('orch_pls', [...sel.dl]); plRender();
+  local.set('orch_pls', [...sel.dl]); plRender(); dlRefresh();
 });
 async function loadPlaylists(add) {
   if (!me || !me.playlists) return;

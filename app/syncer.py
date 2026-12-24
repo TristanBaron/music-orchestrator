@@ -60,8 +60,7 @@ async def _acquire(track: dict, access: dict | None) -> tuple[str, dict, str]:
             found = await asyncio.to_thread(_locate, q_title, q_artist, q_dur, since)
             if not found:  # qobuz-dl a pu ignorer un titre déjà téléchargé : on relit la bibliothèque
                 await asyncio.to_thread(libindex.scan)
-                hit = libindex.find(q_title, q_artist, q_dur)
-                found = hit
+                found = await asyncio.to_thread(libindex.find, q_title, q_artist, q_dur)
             if found:
                 return found[0], found[1], "qobuz"
             last_error = "téléchargé sur Qobuz mais fichier introuvable"
@@ -122,7 +121,8 @@ async def _run(sync_id: str, preloaded: dict | None) -> None:
         if data["title"] and data["title"] != sync["title"]:
             db.sync_update(sync_id, title=data["title"])
         if data.get("truncated"):
-            report["warnings"].append("Playlist tronquée : seuls les premiers titres ont pu être lus")
+            report["warnings"].append("Playlist tronquée : seuls les premiers titres ont pu être lus"
+                                      + (", aucun titre retiré" if sync["mirror"] else ""))
 
         wanted = json.loads(sync["targets"] or "[]")
         allowed = {p["id"] for p in await asyncio.to_thread(playlists.list_for, user)}
@@ -191,7 +191,7 @@ async def _run(sync_id: str, preloaded: dict | None) -> None:
                                       json.dumps(lst))
                         rows[ref]["added_to"] = json.dumps(lst)
         sync = db.sync_get(sync_id) or sync
-        if sync["mirror"]:
+        if sync["mirror"] and not data.get("truncated"):  # lecture partielle : un titre absent est peut-être au-delà de la limite
             current = {tr["ref"] for tr in tracks}
             for ref, row in rows.items():
                 if ref in current:

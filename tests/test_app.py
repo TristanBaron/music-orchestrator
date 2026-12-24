@@ -539,14 +539,16 @@ import time
 
 @pytest.fixture
 def music(tmp_path, monkeypatch):
-    from app import config, db
+    from app import config, db, libindex
     root = tmp_path / "musics"
     (root / "_Playlists").mkdir(parents=True)
     monkeypatch.setattr(config, "MUSIC_DIR", str(root))
     monkeypatch.setattr(config, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(config, "AUTH_ENABLED", True)
     db.init()
+    libindex.reset()
     yield root
+    libindex.reset()
     monkeypatch.setattr(db, "_conn", None)
 
 
@@ -851,6 +853,84 @@ def _src(*titles, truncated=False):
 from app import db as db  # noqa: E402  (utilisé par les helpers ci-dessus)
 
 
+def _submit_and_wait(req, user, access=ACCESS):
+    async def go():
+        j = jobs.submit(req, user, access)
+        for _ in range(100):
+            if j["status"] == "failed" or (j["status"] == "completed" and "« Mix »" in j["note"]):
+                break
+            await asyncio.sleep(0.05)
+        return j
+    return asyncio.run(go())
+
+
+def _owned_world(music, monkeypatch, **kw):
+    """« Creep » est déjà dans la bibliothèque, une playlist « Mix » vide est choisie."""
+    from app import playlists as pl
+    dl = _fake_world(music, monkeypatch, **kw)
+    owned = _audio(music, "Radiohead/Pablo Honey/02 - Creep.flac", mtime=time.time() - 86400)
+    made = pl.read_tags
+    monkeypatch.setattr(pl, "read_tags", lambda p: {"title": "Creep", "artist": "Radiohead", "album": "Pablo Honey",
+                                                    "albumartist": "Radiohead", "duration": 200} if p == owned else made(p))
+    user = {"id": "ida", "name": "alice", "is_admin": 0, "use_shared": 1}
+    plist = pl.create("Mix", False, user)
+
+    def paths():
+        return [l for l in (music / "_Playlists" / plist["id"]).read_text().splitlines() if not l.startswith("#")]
+    return dl, user, plist, paths
+
+
+def _req(plists, **kw):
+    return {"source": "qobuz", "type": "track", "id": "q-Creep", "title": "Creep", "artist": "Radiohead", "duration": 200,
+            "playlists": plists, **kw}
+
+
+OWNED_REL = "../Radiohead/Pablo Honey/02 - Creep.flac"
+
+
+@pytest.mark.parametrize("source,access", [("qobuz", ACCESS), ("ytmusic", ACCESS), ("ytmusic", None)])
+def test_owned_track_joins_playlist_without_download(music, monkeypatch, source, access):
+    dl, user, plist, paths = _owned_world(music, monkeypatch)
+    j = _submit_and_wait(_req([plist], source=source), user, access)
+    assert j["status"] == "completed" and dl == [] and paths() == [OWNED_REL]
+    assert "rien téléchargé" in j["note"] and "« Mix » (+1)" in j["note"]
+    _json.dumps(j)  # renvoyé tel quel par /api/jobs
+    j = _submit_and_wait(_req([plist], source=source), user, access)  # une seconde fois : pas de doublon
+    assert "déjà dedans" in j["note"] and dl == [] and paths() == [OWNED_REL]
+
+
+def test_owned_track_found_under_its_qobuz_name(music, monkeypatch):
+    dl, user, plist, paths = _owned_world(music, monkeypatch)
+    # YouTube l'appelle « Creeep » : reconnu par Qobuz seulement
+    async def qsearch(*a, **k):
+        return [{"source": "qobuz", "type": "track", "id": "q-Creep", "title": "Creep", "artist": "Radiohead", "duration": 200}]
+    monkeypatch.setattr(jobs.qobuz, "search", qsearch)
+    j = _submit_and_wait(_req([plist], source="ytmusic", title="Creeep", id="yt-x"), user)
+    assert j["status"] == "completed" and dl == [] and paths() == [OWNED_REL], (j, dl)
+
+
+def test_download_still_happens_when_owned_file_does_not_apply(music, monkeypatch):
+    dl, user, plist, paths = _owned_world(music, monkeypatch, qobuz_has=("Creep", "Creep (Live)"))
+    # sans playlist choisie, le re-téléchargement demandé a bien lieu
+    async def go():
+        j = jobs.submit(_req([]), user, ACCESS)
+        while j["status"] not in ("completed", "failed"):
+            await asyncio.sleep(0.02)
+    asyncio.run(go())
+    assert dl == [("qobuz", "Creep")] and paths() == []
+    # une autre version du titre n'est pas confondue avec celle possédée
+    dl.clear()
+    _submit_and_wait(_req([plist], id="q-Creep (Live)", title="Creep (Live)"), user)
+    assert dl == [("qobuz", "Creep (Live)")] and paths() == ["../Radiohead/Q/Creep (Live).flac"]
+    # index en panne : le téléchargement continue
+    dl.clear()
+
+    def boom(*a, **k):
+        raise OSError("disque")
+    monkeypatch.setattr(jobs.libindex, "find", boom)
+    assert _submit_and_wait(_req([plist]), user)["status"] == "completed" and dl == [("qobuz", "Creep")]
+
+
 def test_sync_downloads_falls_back_and_writes_m3u(music, monkeypatch):
     dl = _fake_world(music, monkeypatch)
     sid, target = _mk_sync(music)
@@ -897,6 +977,55 @@ def test_sync_mirror_only_removes_what_it_added(music, monkeypatch):
     rep = _json.loads(db.sync_get(sid)["report"])
     assert rep["removed"] == 1
     libindex.reset()
+
+
+def test_sync_mirror_keeps_tracks_pushed_past_the_limit(music, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "MAX_PLAYLIST_TRACKS", 2)
+    _fake_world(music, monkeypatch, qobuz_has=("A", "B", "N"))
+    source = ["A", "B"]
+
+    async def fake_get(path, params=None):
+        if path == "/playlist/1":
+            return {"title": "Ma liste", "nb_tracks": len(source)}
+        return {"data": [{"id": t, "title": t, "duration": 200, "artist": {"name": "Radiohead"}} for t in source]}
+    monkeypatch.setattr(sources.deezer, "_get", fake_get)
+    sid, target = _mk_sync(music, mirror=True)
+
+    def sync():
+        asyncio.run(syncer.run(sid))
+        lines = (music / "_Playlists" / target).read_text().splitlines()
+        return {os.path.basename(l) for l in lines if not l.startswith("#")}, _json.loads(db.sync_get(sid)["report"])
+    assert sync()[0] == {"A.flac", "B.flac"}
+    source[:] = ["N", "A", "B"]                        # B est toujours dans la source, mais au-delà de la limite
+    paths, rep = sync()
+    assert rep["truncated"] and rep["error"] is None
+    assert paths == {"N.flac", "A.flac", "B.flac"} and rep["removed"] == 0
+    assert any("aucun titre retiré" in w for w in rep["warnings"])
+    source[:] = ["N", "A"]                             # lue en entier : B a vraiment quitté la source
+    paths, rep = sync()
+    assert paths == {"N.flac", "A.flac"} and rep["removed"] == 1 and rep["warnings"] == []
+    libindex.reset()
+
+
+def test_truncation_counts_unavailable_tracks(monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "MAX_PLAYLIST_TRACKS", 3)
+
+    class FakeYT:
+        def get_playlist(self, pid, limit=None):
+            return {"title": "YT", "tracks": [{"videoId": "v1", "title": "A"}, {"videoId": None, "title": "Supprimée"},
+                                              {"videoId": "v3", "title": "C"}]}
+    monkeypatch.setattr(sources.ytm, "_get", lambda: FakeYT())
+    r = asyncio.run(sources.fetch("ytmusic", "PLxxxxxxxxxxxx"))
+    assert len(r["tracks"]) == 2 and r["truncated"] is True
+
+    def spotify(n):
+        items = [{"uri": f"spotify:track:{i}", "title": f"T{i}" if i else "", "subtitle": "X"} for i in range(n)]
+        html = f'<script id="__NEXT_DATA__">{_json.dumps({"entity": {"name": "S", "trackList": items}})}</script>'
+        return sources.parse_spotify_embed(html, "pid")
+    assert len(spotify(100)["tracks"]) == 99 and spotify(100)["truncated"] is True
+    assert spotify(99)["truncated"] is False
 
 
 def test_sync_without_mirror_keeps_removed_tracks(music, monkeypatch):
