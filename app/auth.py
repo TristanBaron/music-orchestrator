@@ -1,4 +1,4 @@
-"""Comptes : connexion avec les identifiants Jellyfin, sessions, chiffrement des tokens Qobuz.
+"""Comptes : connexion avec les identifiants Jellyfin (ou locaux, voir accounts.py), sessions, chiffrement des tokens Qobuz.
 
 Le mot de passe Jellyfin n'est jamais stocké : il sert uniquement à interroger Jellyfin, puis on garde une session
 (cookie aléatoire, seule son empreinte SHA-256 est en base).
@@ -66,7 +66,7 @@ def client_ip(request: Request) -> str:
     return last or (request.client.host if request.client else "?")
 
 
-def _begin_attempt(username: str, ip: str):
+def begin_attempt(username: str, ip: str):
     """Compte l'essai AVANT d'interroger Jellyfin (sinon des essais simultanés passeraient sous la limite).
     Retourne la fonction qui l'annule, à appeler s'il n'a pas échoué à cause du mot de passe."""
     now, user = time.time(), username.lower()
@@ -89,7 +89,7 @@ def _begin_attempt(username: str, ip: str):
 
 
 async def jellyfin_login(username: str, password: str, ip: str) -> dict:
-    undo = _begin_attempt(username, ip)
+    undo = begin_attempt(username, ip)
     try:
         async with httpx.AsyncClient(base_url=config.JELLYFIN_URL, timeout=15) as c:
             r = await c.post("/Users/AuthenticateByName", json={"Username": username, "Pw": password},
@@ -121,12 +121,21 @@ async def jellyfin_users() -> list[dict]:
         return r.json()
 
 
+def is_current_kind(uid: str) -> bool:
+    """Le compte correspond-il au mode actif ? Un compte local ne sert plus si Jellyfin est configuré, et inversement."""
+    return uid.startswith(db.LOCAL_PREFIX) == config.local_accounts()
+
+
+def known_users() -> list[dict]:
+    return [u for u in db.list_users() if is_current_kind(u["id"])]
+
+
 def apply_accounts(users: list[dict]) -> None:
     """Aligne les comptes connus ici sur Jellyfin : droits admin à jour, sessions fermées si supprimé ou désactivé."""
     if not users:
         return  # réponse anormale (il reste toujours au moins un admin) : on ne déconnecte personne
     current = {u["Id"]: u for u in users}
-    for known in db.list_users():
+    for known in known_users():
         u = current.get(known["id"])
         policy = (u or {}).get("Policy") or {}
         if u is None or policy.get("IsDisabled"):
@@ -141,7 +150,7 @@ async def loop() -> None:
     """Revérifie les comptes régulièrement. Jellyfin injoignable : rien ne change, on réessaie au tour suivant."""
     while True:
         await asyncio.sleep(config.ACCOUNT_CHECK_MINUTES * 60)
-        if not config.AUTH_ENABLED:
+        if not config.AUTH_ENABLED or config.local_accounts():
             continue
         try:
             apply_accounts(await jellyfin_users())
@@ -175,7 +184,8 @@ def optional_user(request: Request) -> dict | None:
     token = request.cookies.get(COOKIE)
     if not token:
         return None
-    return db.get_session(hashlib.sha256(token.encode()).hexdigest())
+    user = db.get_session(hashlib.sha256(token.encode()).hexdigest())
+    return user if user and is_current_kind(user["id"]) else None
 
 
 def current_user(request: Request) -> dict:

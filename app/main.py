@@ -13,12 +13,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, security, sources, syncer, theme, ytm
+from . import accounts, auth, config, db, deezer, jobs, library, matching, playlists, qobuz, security, sources, syncer, theme, ytm
 
 
 @asynccontextmanager
 async def lifespan(_app):
     db.init()
+    accounts.announce_setup()
     task = asyncio.create_task(library.loop())  # index de la bibliothèque Jellyfin, rafraîchi périodiquement
     sync_task = asyncio.create_task(syncer.loop())  # synchros de playlists arrivées à échéance
     auth_task = asyncio.create_task(auth.loop())  # comptes Jellyfin supprimés, désactivés ou plus admin
@@ -50,11 +51,16 @@ class LoginReq(BaseModel):
     password: str = Field(max_length=1000)
 
 
+def _accounts_mode() -> str:
+    return "local" if config.local_accounts() else "jellyfin"
+
+
 def _me(user: dict) -> dict:
     access = auth.qobuz_access(user)
     return {
         "authenticated": True,
         "auth_enabled": config.AUTH_ENABLED,
+        "accounts": _accounts_mode(),
         "id": user["id"],
         "name": user["name"],
         "is_admin": bool(user["is_admin"]),
@@ -71,7 +77,8 @@ def _me(user: dict) -> dict:
 async def me(request: Request):
     user = auth.optional_user(request)
     if not user:
-        return {"authenticated": False, "auth_enabled": True}
+        return {"authenticated": False, "auth_enabled": True, "accounts": _accounts_mode(),
+                "setup": accounts.needs_setup()}
     return _me(user)
 
 
@@ -79,7 +86,11 @@ async def me(request: Request):
 async def login(req: LoginReq, request: Request, response: Response):
     if not config.AUTH_ENABLED:
         raise HTTPException(404, "Connexion désactivée")
-    user = await auth.jellyfin_login(req.username.strip(), req.password, auth.client_ip(request))
+    ip = auth.client_ip(request)
+    if config.local_accounts():
+        user = await accounts.login(req.username, req.password, ip)
+    else:
+        user = await auth.jellyfin_login(req.username.strip(), req.password, ip)
     auth.open_session(response, request, user)
     return _me({**db.get_user(user["id"])})
 
@@ -87,6 +98,38 @@ async def login(req: LoginReq, request: Request, response: Response):
 @app.post("/api/logout")
 async def logout(request: Request, response: Response):
     auth.close_session(request, response)
+    return {"ok": True}
+
+
+def _need_local() -> None:
+    if not config.local_accounts():
+        raise HTTPException(400, "Les comptes se gèrent dans Jellyfin")
+
+
+class SetupReq(LoginReq):
+    code: str = Field(max_length=100)
+
+
+@app.post("/api/setup", status_code=201)
+async def setup(req: SetupReq, request: Request, response: Response):
+    """Premier compte administrateur, protégé par le code écrit dans les journaux du conteneur."""
+    _need_local()
+    user = await accounts.setup(req.code, req.username, req.password, auth.client_ip(request))
+    auth.open_session(response, request, user)
+    return _me(db.get_user(user["id"]))
+
+
+class PasswordReq(BaseModel):
+    current: str = Field(max_length=1000)
+    new: str = Field(max_length=1000)
+
+
+@app.put("/api/account/password")
+async def change_password(req: PasswordReq, request: Request, response: Response,
+                          user: dict = Depends(auth.current_user)):
+    _need_local()
+    await accounts.change_password(user, req.current, req.new, auth.client_ip(request))
+    auth.open_session(response, request, user)  # les autres appareils sont déconnectés, pas celui-ci
     return {"ok": True}
 
 
@@ -98,7 +141,7 @@ class QobuzKeyReq(BaseModel):
 @app.put("/api/account/qobuz")
 async def set_qobuz_key(req: QobuzKeyReq, user: dict = Depends(auth.current_user)):
     if not config.AUTH_ENABLED:
-        raise HTTPException(400, "Disponible uniquement avec la connexion Jellyfin")
+        raise HTTPException(400, "Disponible uniquement avec les comptes activés")
     token = req.token.strip().strip("\"'")
     email = req.email.strip()
     if len(token) < 20:
@@ -119,28 +162,67 @@ async def delete_qobuz_key(user: dict = Depends(auth.current_user)):
     return _me(user)
 
 
-class SharedReq(BaseModel):
-    use_shared: bool
+class UserPatch(BaseModel):
+    use_shared: bool | None = None
+    is_admin: bool | None = None  # comptes locaux seulement
+
+
+class NewUserReq(BaseModel):
+    name: str = Field(max_length=200)
+    is_admin: bool = False
 
 
 @app.get("/api/admin/users")
 async def admin_users(_admin: dict = Depends(auth.admin_user)):
-    try:  # tous les comptes Jellyfin, même ceux qui ne se sont jamais connectés ici
-        users = await auth.jellyfin_users()
-        for u in users:
-            db.upsert_user(u["Id"], u["Name"], bool((u.get("Policy") or {}).get("IsAdministrator")))
-        auth.apply_accounts(users)
-    except Exception:
-        pass
+    if not config.local_accounts():
+        try:  # tous les comptes Jellyfin, même ceux qui ne se sont jamais connectés ici
+            users = await auth.jellyfin_users()
+            for u in users:
+                db.upsert_user(u["Id"], u["Name"], bool((u.get("Policy") or {}).get("IsAdministrator")))
+            auth.apply_accounts(users)
+        except Exception:
+            pass
     return [{"id": u["id"], "name": u["name"], "is_admin": bool(u["is_admin"]), "use_shared": bool(u["use_shared"]),
-             "has_own_key": bool(u["qobuz_token"]), "last_login": u["last_login"]} for u in db.list_users()]
+             "has_own_key": bool(u["qobuz_token"]), "last_login": u["last_login"]} for u in auth.known_users()]
 
 
 @app.put("/api/admin/users/{uid}")
-async def admin_set_user(uid: str, req: SharedReq, _admin: dict = Depends(auth.admin_user)):
-    if not db.get_user(uid):
+async def admin_set_user(uid: str, req: UserPatch, _admin: dict = Depends(auth.admin_user)):
+    _known(uid)
+    if req.is_admin is not None:
+        _need_local()
+        accounts.set_admin(uid, req.is_admin)
+    if req.use_shared is not None:
+        db.set_shared(uid, req.use_shared)
+    return {"ok": True}
+
+
+def _known(uid: str) -> None:
+    if not auth.is_current_kind(uid) or not db.get_user(uid):
         raise HTTPException(404, "Utilisateur inconnu")
-    db.set_shared(uid, req.use_shared)
+
+
+@app.post("/api/admin/users", status_code=201)
+async def admin_add_user(req: NewUserReq, _admin: dict = Depends(auth.admin_user)):
+    _need_local()
+    user, password = await accounts.create(req.name, req.is_admin)
+    return {"id": user["id"], "name": user["name"], "password": password}  # montré une seule fois
+
+
+@app.post("/api/admin/users/{uid}/password")
+async def admin_reset_password(uid: str, admin: dict = Depends(auth.admin_user)):
+    _need_local()
+    _known(uid)
+    if uid == admin["id"]:
+        raise HTTPException(409, "Change ton propre mot de passe depuis le menu du compte")
+    return {"name": db.get_user(uid)["name"], "password": await accounts.reset_password(uid)}
+
+
+@app.delete("/api/admin/users/{uid}")
+async def admin_delete_user(uid: str, admin: dict = Depends(auth.admin_user)):
+    _need_local()
+    _known(uid)
+    accounts.delete(uid, admin)
     return {"ok": True}
 
 

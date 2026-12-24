@@ -1,4 +1,8 @@
 import asyncio
+import os
+
+os.environ["AUTH_ENABLED"] = "false"  # les tests de comptes l'activent eux-mêmes (fixtures authed, local)
+
 from fastapi.testclient import TestClient
 
 from app import main, jobs, matching
@@ -1115,11 +1119,11 @@ def test_client_ip_ignores_forged_header():
 def test_login_rate_limits(monkeypatch):
     from app import auth
     monkeypatch.setattr(auth, "_fails", {})
-    ok = lambda user, ip: auth._begin_attempt(user, ip)
+    ok = lambda user, ip: auth.begin_attempt(user, ip)
 
     def blocked(user, ip):
         with pytest.raises(main.HTTPException) as e:
-            auth._begin_attempt(user, ip)
+            auth.begin_attempt(user, ip)
         return e.value.status_code == 429
     for _ in range(5):
         ok("Alice", "1.1.1.1")
@@ -1246,3 +1250,125 @@ def test_docker_filter_allows_exactly_what_we_use(monkeypatch):
                  "/v1.47/containers/ab12/start", "/v1.47/images/create"):
         assert not allowed("POST", path), path
     assert not allowed("GET", "/v1.47/containers/json")
+
+
+# ---------------------------------------------------------------- comptes sans Jellyfin
+ADMIN_PW = "un mot de passe long"
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch, caplog):
+    """App avec comptes propres à l'orchestrateur (pas de Jellyfin), sans aucun compte au départ."""
+    from app import auth, config
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "AUTH_ENABLED", True)
+    monkeypatch.setattr(config, "JELLYFIN_URL", "")
+    monkeypatch.setattr(auth, "_fails", {})
+    with TestClient(main.app) as c:
+        c.code = caplog.text.rsplit("code : ", 1)[1].split()[0]
+        yield c
+    monkeypatch.setattr(db, "_conn", None)
+
+
+def make_admin(c, **kw):
+    return c.post("/api/setup", json={"code": c.code, "username": "Chef", "password": ADMIN_PW, **kw})
+
+
+def test_auth_is_on_without_jellyfin():
+    import subprocess
+    import sys
+    run = lambda env: subprocess.run([sys.executable, "-c", "from app import config; print(config.local_accounts())"],
+                                     env={**{k: v for k, v in os.environ.items() if k not in ("AUTH_ENABLED", "JELLYFIN_URL")}, **env},
+                                     capture_output=True, text=True).stdout.strip()
+    assert run({}) == "True"                                                         # protégé par défaut
+    assert run({"JELLYFIN_URL": "http://jf"}) == "False" and run({"AUTH_ENABLED": "false"}) == "False"
+
+
+def test_local_setup_needs_code_once(local):
+    m = local.get("/api/me").json()
+    assert m == {"authenticated": False, "auth_enabled": True, "accounts": "local", "setup": True}
+    assert local.get("/api/history").status_code == 401
+    assert make_admin(local, code="0" * 12).status_code == 403
+    assert make_admin(local, password="court").status_code == 400
+    assert make_admin(local, username="../x").status_code == 400
+    db.save({"id": "h", "source": "qobuz", "type": "track", "title": "Avant", "artist": "", "status": "completed",
+             "created": 1, "user_id": "local", "user_name": "local"})
+    r = make_admin(local)
+    assert r.status_code == 201 and r.json()["is_admin"] and r.json()["accounts"] == "local"
+    assert local.get("/api/history").json()[0]["user_name"] == "Chef"                # données d'avant les comptes reprises
+    assert make_admin(local, username="Pirate").status_code == 409                   # le code ne sert qu'une fois
+    assert ADMIN_PW not in str(db.local_get(name_key="chef"))
+    local.post("/api/logout")
+    assert local.get("/api/me").json()["setup"] is False
+
+
+def test_local_setup_code_guessing_is_limited(local):
+    codes = [make_admin(local, code=f"{i:012d}").status_code for i in range(6)]
+    assert codes == [403] * 5 + [429]
+
+
+def test_local_login_and_password_change(local):
+    make_admin(local)
+    other = TestClient(main.app)
+    assert login(other, "chef", "mauvais mot de passe").status_code == 401
+    assert login(other, "inconnu", ADMIN_PW).status_code == 401
+    assert login(other, " CHEF ", ADMIN_PW).status_code == 200
+    change = lambda cur, new: local.put("/api/account/password", json={"current": cur, "new": new}).status_code
+    assert change("faux", "nouveau mot de passe") == 403
+    assert change(ADMIN_PW, "court") == 400
+    assert change(ADMIN_PW, "nouveau mot de passe") == 200
+    assert local.get("/api/history").status_code == 200                              # cet appareil reste connecté
+    assert other.get("/api/history").status_code == 401                              # les autres non
+    assert login(other, "chef", ADMIN_PW).status_code == 401
+    assert login(other, "chef", "nouveau mot de passe").status_code == 200
+
+
+def test_local_user_management(local):
+    me = make_admin(local).json()
+    r = local.post("/api/admin/users", json={"name": "Alice"})
+    alice = r.json()
+    assert r.status_code == 201 and len(alice["password"]) >= 16
+    assert local.post("/api/admin/users", json={"name": "ALICE"}).status_code == 409
+    a, url = TestClient(main.app), "/api/admin/users/" + alice["id"]
+    assert login(a, "alice", alice["password"]).status_code == 200
+    for call in (lambda: a.get("/api/admin/users"), lambda: a.post("/api/admin/users", json={"name": "x"}),
+                 lambda: a.put(url, json={"is_admin": True}), lambda: a.post(url + "/password"), lambda: a.delete(url)):
+        assert call().status_code == 403
+    listed = local.get("/api/admin/users").json()
+    assert [u["name"] for u in listed] == ["Alice", "Chef"] and "password" not in str(listed)
+    # impossible de se retrouver sans administrateur
+    assert local.delete("/api/admin/users/" + me["id"]).status_code == 409
+    assert local.put("/api/admin/users/" + me["id"], json={"is_admin": False}).status_code == 409
+    assert local.put(url, json={"is_admin": True}).status_code == 200 and a.get("/api/admin/users").status_code == 200
+    assert local.put(url, json={"is_admin": False}).status_code == 200 and a.get("/api/admin/users").status_code == 403
+    new = local.post(url + "/password").json()["password"]
+    assert a.get("/api/history").status_code == 401 and login(a, "alice", new).status_code == 200
+    db.sync_add({"id": "s1", "owner_id": alice["id"], "owner_name": "Alice", "title": "T", "targets": "[]", "active": 1,
+                 "next_run": 1, "status": "idle"})
+    assert local.delete(url).status_code == 200
+    assert a.get("/api/history").status_code == 401 and login(a, "alice", new).status_code == 401
+    s = db.sync_get("s1")
+    assert (s["owner_name"], s["active"], s["next_run"]) == ("Chef", 0, None)        # en pause, confiée à l'admin
+    assert local.delete(url).status_code == 404
+
+
+def test_account_kinds_do_not_mix(local, monkeypatch):
+    from app import auth, config
+    me = make_admin(local).json()
+    db.upsert_user("abc123", "jelly", True)
+    assert [u["name"] for u in local.get("/api/admin/users").json()] == ["Chef"]
+    monkeypatch.setattr(config, "JELLYFIN_URL", "http://jf")                          # Jellyfin ajouté ensuite
+    assert local.get("/api/me").json() == {"authenticated": False, "auth_enabled": True, "accounts": "jellyfin", "setup": False}
+    auth.apply_accounts([_jf_account("abc123", "jelly", admin=True)])
+    assert db.get_user(me["id"])["is_admin"]                                         # le compte local est conservé intact
+    assert make_admin(local).status_code == 400
+
+
+def test_password_rescue_command(local, capsys):
+    from app import accounts
+    make_admin(local)
+    assert accounts.main(["personne"]) == 1 and "Chef (admin)" in capsys.readouterr().out
+    assert accounts.main(["chef"]) == 0
+    new = capsys.readouterr().out.split(" : ")[1].split()[0]
+    assert local.get("/api/history").status_code == 401
+    assert login(local, "chef", new).status_code == 200

@@ -24,12 +24,14 @@
 
 <main id="login" hidden>
   <div class="box">
-    <h2>Connexion</h2>
-    <p class="help" style="margin-top:6px">Utilise ton compte Jellyfin (même identifiant et mot de passe).</p>
+    <h2 id="l-t">Connexion</h2>
+    <p class="help" id="l-h" style="margin-top:6px"></p>
     <form id="lf">
+      <input type="text" id="lc" placeholder="Code de création" aria-label="Code de création" autocomplete="off" autocapitalize="none" hidden>
       <input type="text" id="lu" placeholder="Nom d'utilisateur" aria-label="Nom d'utilisateur" autocomplete="username" autocapitalize="none" required>
       <input type="password" id="lp" placeholder="Mot de passe" aria-label="Mot de passe" autocomplete="current-password">
-      <button class="primary">Se connecter</button>
+      <input type="password" id="lp2" placeholder="Confirme le mot de passe" aria-label="Confirme le mot de passe" autocomplete="new-password" hidden>
+      <button class="primary" id="l-ok">Se connecter</button>
     </form>
     <div id="lerr" class="err" role="alert"></div>
   </div>
@@ -46,6 +48,7 @@
       <div class="pop">
         <div class="who"><div id="who"></div><div class="help" id="who-q"></div></div>
         <button id="b-acc">Mon compte Qobuz</button>
+        <button id="b-pw" hidden>Mot de passe</button>
         <button id="b-adm" hidden>Utilisateurs</button>
         <button id="b-out">Déconnexion</button>
       </div>
@@ -156,9 +159,30 @@
   </form>
 </dialog>
 
+<dialog id="d-pw" aria-labelledby="pw-t">
+  <h3 id="pw-t">Changer mon mot de passe</h3>
+  <form id="pw-f">
+    <input type="text" id="pw-user" autocomplete="username" hidden>
+    <label class="f" for="pw-cur">Mot de passe actuel</label>
+    <input type="password" id="pw-cur" autocomplete="current-password" required>
+    <label class="f" for="pw-new">Nouveau mot de passe (10 caractères au minimum)</label>
+    <input type="password" id="pw-new" autocomplete="new-password" minlength="10" required>
+    <label class="f" for="pw-new2">Confirme le nouveau mot de passe</label>
+    <input type="password" id="pw-new2" autocomplete="new-password" required>
+    <p class="help" style="margin-top:12px">Tes autres appareils seront déconnectés.</p>
+    <div id="pw-err" class="err" role="alert"></div>
+    <div class="actions"><button type="button" data-close>Annuler</button><button class="primary">Changer</button></div>
+  </form>
+</dialog>
+
 <dialog id="d-adm" aria-labelledby="adm-t">
   <h3 id="adm-t">Utilisateurs</h3>
   <p class="help">Active la clé Qobuz commune (celle de qobuz-dl) pour les utilisateurs de ton choix. Si quelqu'un a sa propre clé, elle passe en premier. Les administrateurs y ont toujours accès.</p>
+  <form id="adm-f" class="addrow" hidden>
+    <input type="text" id="adm-name" placeholder="Nom du nouvel utilisateur" aria-label="Nom du nouvel utilisateur" autocomplete="off" autocapitalize="none" maxlength="40" required>
+    <button class="primary">Ajouter</button>
+  </form>
+  <div id="adm-msg" role="status"></div>
   <div id="adm-list" style="margin-top:12px"></div>
   <div class="actions"><button type="button" data-close>Fermer</button></div>
 </dialog>

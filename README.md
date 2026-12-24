@@ -41,9 +41,28 @@ Tests : `pytest tests`.
 
 ## Comptes utilisateurs
 
-Dès que `JELLYFIN_URL` est défini, la page demande une connexion avec un compte Jellyfin (le mot de passe n'est jamais stocké).
+La page demande toujours une connexion :
 
-- Un compte supprimé ou désactivé dans Jellyfin perd l'accès en 5 minutes au plus (`ACCOUNT_CHECK_MINUTES`) ; un droit admin retiré suit le même délai. Il faut `JELLYFIN_API_KEY`. Un changement de mot de passe ne ferme pas les sessions ouvertes, et les synchros déjà actives de ce compte continuent : un admin peut les arrêter.
+- **Avec `JELLYFIN_URL`** : comptes Jellyfin (le mot de passe n'est jamais stocké).
+- **Sans `JELLYFIN_URL`** : comptes propres à l'orchestrateur, voir ci-dessous.
+- **`AUTH_ENABLED=false`** : pas de connexion, tout visiteur est administrateur. Réseau local uniquement.
+
+### Sans Jellyfin
+
+1. Démarrer le conteneur, puis lire ses journaux : `Aucun compte administrateur. Ouvre la page et crée-le avec ce code : …`. Le code change à chaque démarrage et ne sert qu'une fois.
+2. Ouvrir la page et créer le compte administrateur avec ce code. L'historique, les synchros et les playlists créés avant l'activation des comptes lui sont rattachés.
+3. Menu du compte > « Utilisateurs » : ajouter des comptes. Le mot de passe est généré et affiché une seule fois ; chacun peut le changer dans « Mot de passe » (10 caractères au minimum).
+
+- Supprimer un compte ne supprime aucun fichier ; ses synchros sont mises en pause et passent à l'administrateur qui l'a supprimé.
+- Changer ou réinitialiser un mot de passe déconnecte les autres appareils.
+- Mot de passe administrateur perdu, dans le conteneur : `python -m app.accounts NOM` en affiche un nouveau. Sans nom, la commande liste les comptes.
+- Les mots de passe sont stockés sous forme d'empreinte (scrypt).
+- Ajouter ou retirer `JELLYFIN_URL` plus tard change de type de comptes. Les autres sont gardés mais inactifs, et leurs données ne suivent pas (un administrateur les voit toujours).
+
+### Règles communes
+
+
+- Comptes Jellyfin : un compte supprimé ou désactivé dans Jellyfin perd l'accès en 5 minutes au plus (`ACCOUNT_CHECK_MINUTES`) ; un droit admin retiré suit le même délai. Il faut `JELLYFIN_API_KEY`. Un changement de mot de passe ne ferme pas les sessions ouvertes, et les synchros déjà actives de ce compte continuent : un admin peut les arrêter.
 - **Clé Qobuz personnelle** : « Mon compte Qobuz » (email + token récupéré sur play.qobuz.com). Vérifiée avant enregistrement, chiffrée en base (`SECRET_KEY`).
 - **Clé commune** : celle de ton conteneur qobuz-dl. L'admin coche, dans « Utilisateurs », qui peut l'utiliser ; la clé perso a la priorité.
 - Sans clé ni autorisation : recherche et téléchargement YouTube Music (yubal) uniquement.
@@ -61,7 +80,7 @@ Déjà en place dans l'application : essais de connexion limités (5 par compte 
 2. **Box** : seul le port 443 (et 80 pour les certificats) est redirigé, vers Nginx Proxy Manager. Jamais 8099, 81 (administration de NPM), 2375, yubal ou TrueNAS.
 3. **`FRAME_ANCESTORS`** : adresse publique de Jellyfin (`https://jellyfin.exemple.fr`), plusieurs possibles séparées par des espaces. Aucun autre site ne pourra afficher la page. Une adresse locale utilisée pour ouvrir Jellyfin doit y figurer aussi.
 4. **Docker filtré** : `docker-compose.yml` place un filtre (`docker-proxy`) entre l'orchestrateur et Docker. L'orchestrateur n'a plus le socket ; il ne peut que lancer des commandes dans le conteneur qobuz-dl. À adapter : le nom de ce conteneur (dans `QOBUZ_CONTAINER` **et** dans la règle `-allowPOST`) et le groupe du socket (`stat -c %g /var/run/docker.sock`).
-5. **Comptes Jellyfin** : un mot de passe long pour chacun, aucun compte sans mot de passe.
+5. **Comptes** (Jellyfin ou locaux) : un mot de passe long pour chacun, aucun compte sans mot de passe.
 
 Limite : le filtre réduit les dégâts possibles sans les supprimer. Il ne contrôle pas les options de la commande, dont le mode privilégié : un attaquant qui prendrait le contrôle de l'orchestrateur pourrait encore s'en servir pour atteindre le NAS. Garder les images à jour.
 

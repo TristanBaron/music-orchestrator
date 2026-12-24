@@ -181,7 +181,12 @@ dialog details { margin:14px 0; } dialog details summary { cursor:pointer; }
 .check input { width:18px; height:18px; margin:0; flex:none; }
 .check .n { flex:1; min-width:0; overflow-wrap:anywhere; }
 .urow { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; border-bottom:1px solid var(--line); }
-.urow .n { min-width:0; overflow-wrap:anywhere; }
+.urow .n { flex:1; min-width:0; overflow-wrap:anywhere; }
+.urow.local { flex-wrap:wrap; justify-content:flex-start; gap:4px 20px; } .urow.local .n { flex:1 1 100%; }
+.urow .uacts { display:flex; flex-wrap:wrap; gap:8px; }
+.addrow { display:flex; gap:8px; margin-top:16px; } .addrow input { flex:1; min-width:0; }
+.newpw { margin-top:12px; padding:14px; background:var(--s2); border-radius:var(--radius); }
+.newpw code { display:block; margin:8px 0; padding:10px 12px; font-size:16px; background:var(--s3); user-select:all; }
 
 #login { max-width:420px; padding-top:12vh; }
 #login .box { padding:28px; }

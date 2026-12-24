@@ -33,9 +33,10 @@ PLAYLISTS_SUBDIR = os.getenv("PLAYLISTS_SUBDIR", "_Playlists")
 # Nombre maximum de titres lus dans une playlist importée (les suivants sont ignorés, avec un avertissement).
 MAX_PLAYLIST_TRACKS = int(os.getenv("MAX_PLAYLIST_TRACKS", "500"))
 
-# --- Comptes utilisateurs (connexion avec les identifiants Jellyfin) ---
-# Activé automatiquement si JELLYFIN_URL est renseigné ; AUTH_ENABLED=false pour le désactiver (accès libre).
-AUTH_ENABLED = bool(JELLYFIN_URL) and os.getenv("AUTH_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+# --- Comptes utilisateurs ---
+# Toujours actifs : comptes Jellyfin si JELLYFIN_URL est renseigné, sinon comptes propres à l'orchestrateur.
+# AUTH_ENABLED=false pour les désactiver (accès libre : tout visiteur est admin).
+AUTH_ENABLED = os.getenv("AUTH_ENABLED", "true").strip().lower() not in ("false", "0", "no")
 # Chiffre les tokens Qobuz des utilisateurs en base. Vide = clé générée et gardée dans DATA_DIR/secret.key.
 SECRET_KEY = os.getenv("SECRET_KEY", "")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "30"))
@@ -47,6 +48,11 @@ COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
 # Adresse(s) publique(s) de Jellyfin, séparées par des espaces : seuls sites autorisés à afficher la page en iframe.
 FRAME_ANCESTORS = " ".join(os.getenv("FRAME_ANCESTORS", "").replace(";", " ").replace(",", " ").split())
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "auto").strip().lower()  # auto | true | false
+
+
+def local_accounts() -> bool:
+    """Comptes propres à l'orchestrateur (pas de Jellyfin configuré) ?"""
+    return AUTH_ENABLED and not JELLYFIN_URL
 
 
 def jellyfin_headers() -> dict:

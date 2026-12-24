@@ -86,7 +86,7 @@ let me = null, timer = null;
 const _fetch = window.fetch.bind(window);
 window.fetch = async (...a) => {
   const r = await _fetch(...a);
-  if (r.status === 401 && !String(a[0]).includes('api/login') && me) { me = null; showLogin(); }
+  if (r.status === 401 && !String(a[0]).includes('api/login') && me) { me = null; boot(); }
   return r;
 };
 async function getJSON(url, opts) {
@@ -286,17 +286,27 @@ async function loadJobs() {
 }
 
 // ---- Connexion, compte, administration
-function showLogin() {
+let setupMode = false;
+function showLogin(info) {  // info : réponse de api/me (type de comptes, premier compte à créer)
+  if (info) {
+    setupMode = !!info.setup;
+    $('#l-t').textContent = setupMode ? 'Créer le compte administrateur' : 'Connexion';
+    $('#l-h').textContent = setupMode ? 'Première utilisation : le code est écrit dans les journaux du conteneur music-orchestrator. Mot de passe : 10 caractères au minimum.'
+      : info.accounts === 'local' ? 'Utilise le compte créé par l\'administrateur de cette page.' : 'Utilise ton compte Jellyfin (même identifiant et mot de passe).';
+    $('#l-ok').textContent = setupMode ? 'Créer le compte' : 'Se connecter';
+    for (const id of ['#lc', '#lp2']) { $(id).hidden = !setupMode; $(id).required = setupMode; $(id).value = ''; }
+    $('#lp').autocomplete = setupMode ? 'new-password' : 'current-password';
+  }
   clearInterval(timer); timer = null; stopPreview();
   document.querySelectorAll('dialog[open]').forEach(d => d.close());
-  $('#app').hidden = true; $('#login').hidden = false; $('#lp').value = ''; $('#lu').focus();
+  $('#app').hidden = true; $('#login').hidden = false; $('#lp').value = ''; $(setupMode ? '#lc' : '#lu').focus();
 }
 function showApp() {
   $('#login').hidden = true; $('#app').hidden = false;
   $('#menu').hidden = !me.auth_enabled;
   $('#who').textContent = me.name + (me.is_admin ? ' (admin)' : '');
   $('#who-q').textContent = { own:'Qobuz : ta clé', shared:'Qobuz : clé commune' }[me.qobuz.mode] || 'Qobuz : aucune clé';
-  $('#b-adm').hidden = !me.is_admin;
+  $('#b-adm').hidden = !me.is_admin; $('#b-pw').hidden = me.accounts !== 'local';
   current = []; hist = []; active = new Set(); $('#res-wrap').hidden = true; $('#errs').innerHTML = '';
   $('#plbar').hidden = $('#nav').hidden = !me.playlists; syncJson = ''; plInit = false; sel.sync.clear(); shFilter = ''; shKey = '';
   if (me.playlists) loadPlaylists();
@@ -304,15 +314,29 @@ function showApp() {
   clearInterval(timer); timer = setInterval(loadJobs, 3000);
 }
 async function boot() {
-  try { const m = await (await _fetch('api/me')).json(); if (m.authenticated) { me = m; showApp(); } else showLogin(); }
+  try { const m = await (await _fetch('api/me')).json(); if (m.authenticated) { me = m; showApp(); } else showLogin(m); }
   catch (_) { showLogin(); }
 }
 $('#lf').addEventListener('submit', async e => {
   e.preventDefault(); $('#lerr').textContent = '';
-  try { me = await getJSON('api/login', send('POST', { username: $('#lu').value, password: $('#lp').value })); showApp(); }
-  catch (err) { $('#lerr').textContent = err.message; }
+  const body = { username: $('#lu').value, password: $('#lp').value }, b = $('#l-ok');
+  if (setupMode && body.password !== $('#lp2').value) { $('#lerr').textContent = 'Les deux mots de passe sont différents.'; return; }
+  b.disabled = true;
+  try {
+    me = setupMode ? await getJSON('api/setup', send('POST', { ...body, code: $('#lc').value })) : await getJSON('api/login', send('POST', body));
+    $('#lp2').value = $('#lc').value = ''; showApp();
+  } catch (err) { $('#lerr').textContent = err.message; }
+  b.disabled = false;
 });
-$('#b-out').addEventListener('click', async () => { await _fetch('api/logout', { method:'POST' }); me = null; showLogin(); });
+$('#b-out').addEventListener('click', async () => { await _fetch('api/logout', { method:'POST' }); me = null; boot(); });
+
+$('#b-pw').addEventListener('click', () => { $('#pw-f').reset(); $('#pw-user').value = me.name; $('#pw-err').textContent = ''; $('#d-pw').showModal(); });
+$('#pw-f').addEventListener('submit', async e => {
+  e.preventDefault(); $('#pw-err').textContent = '';
+  if ($('#pw-new').value !== $('#pw-new2').value) { $('#pw-err').textContent = 'Les deux nouveaux mots de passe sont différents.'; return; }
+  try { await getJSON('api/account/password', send('PUT', { current: $('#pw-cur').value, new: $('#pw-new').value })); $('#pw-f').reset(); $('#d-pw').close(); }
+  catch (err) { $('#pw-err').textContent = err.message; }
+});
 
 function accStatus() {
   const q = me.qobuz;
@@ -335,16 +359,48 @@ $('#acc-del').addEventListener('click', async () => {
   try { me = await getJSON('api/account/qobuz', { method:'DELETE' }); accStatus(); showApp(); } catch (err) { $('#acc-err').textContent = err.message; }
 });
 
-$('#b-adm').addEventListener('click', async () => {
-  $('#adm-list').innerHTML = '<div class="msg">Chargement…</div>'; $('#d-adm').showModal();
+// Utilisateurs. Comptes Jellyfin : seule la clé commune se règle ici. Comptes locaux : ajout, droits, mot de passe, suppression.
+function userRow(u, isLocal) {
+  const tags = (u.is_admin ? '<span class="tag">admin</span>' : '') + (u.has_own_key ? '<span class="tag own">clé perso</span>' : '');
+  const toggle = (key, label, on, off) => `<label class="switch"><input type="checkbox" data-id="${esc(u.id)}" data-key="${key}" aria-label="${label} : ${esc(u.name)}" ${on ? 'checked' : ''} ${off ? 'disabled' : ''}>${isLocal ? label : ''}</label>`;
+  const shared = toggle('use_shared', 'Clé commune', u.use_shared || u.is_admin, u.is_admin);
+  if (!isLocal) return `<div class="urow"><div class="n">${esc(u.name)}<div class="tags">${tags}</div></div>${shared}</div>`;
+  const self = u.id === me.id;
+  return `<div class="urow local"><div class="n">${esc(u.name)}${self ? ' <span class="help">(toi)</span>' : ''}<div class="tags">${tags}</div></div>
+    ${shared}${toggle('is_admin', 'Admin', u.is_admin, self)}
+    ${self ? '' : `<div class="uacts"><button type="button" data-reset="${esc(u.id)}">Nouveau mot de passe</button><button type="button" class="icon" data-del="${esc(u.id)}" title="Supprimer" aria-label="Supprimer ${esc(u.name)}">${icon('trash')}</button></div>`}</div>`;
+}
+async function loadUsers() {
   try {
-    $('#adm-list').innerHTML = (await getJSON('api/admin/users')).map(u => `<div class="urow"><div class="n">${esc(u.name)}<div class="tags">${u.is_admin ? '<span class="tag">admin</span>' : ''}${u.has_own_key ? '<span class="tag own">clé perso</span>' : ''}</div></div>
-      <label class="switch"><input type="checkbox" data-id="${esc(u.id)}" aria-label="Clé commune pour ${esc(u.name)}" ${u.use_shared || u.is_admin ? 'checked' : ''} ${u.is_admin ? 'disabled' : ''}></label></div>`).join('') || '<div class="msg">Aucun utilisateur.</div>';
-  } catch (err) { $('#adm-list').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    const isLocal = me.accounts === 'local';
+    $('#adm-list').innerHTML = (await getJSON('api/admin/users')).map(u => userRow(u, isLocal)).join('') || '<div class="msg">Aucun utilisateur.</div>';
+  } catch (err) { admError(err); }
+}
+const admError = err => { $('#adm-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; };
+const showPassword = d => { $('#adm-msg').innerHTML = `<div class="newpw">Mot de passe de <b>${esc(d.name)}</b> :<code>${esc(d.password)}</code><span class="help">Copie-le maintenant, il ne sera plus affiché. ${esc(d.name)} pourra le changer dans son menu.</span></div>`; };
+$('#b-adm').addEventListener('click', () => {
+  $('#adm-msg').innerHTML = ''; $('#adm-name').value = ''; $('#adm-f').hidden = me.accounts !== 'local';
+  $('#adm-list').innerHTML = '<div class="msg">Chargement…</div>'; $('#d-adm').showModal(); loadUsers();
+});
+$('#d-adm').addEventListener('close', () => { $('#adm-msg').innerHTML = ''; });
+$('#adm-f').addEventListener('submit', async e => {
+  e.preventDefault(); $('#adm-msg').innerHTML = '';
+  try { showPassword(await getJSON('api/admin/users', send('POST', { name: $('#adm-name').value }))); $('#adm-name').value = ''; loadUsers(); }
+  catch (err) { admError(err); }
 });
 $('#adm-list').addEventListener('change', async e => {
   const c = e.target.closest('input[data-id]'); if (!c) return;
-  try { await getJSON('api/admin/users/' + encodeURIComponent(c.dataset.id), send('PUT', { use_shared: c.checked })); } catch (_) { c.checked = !c.checked; }
+  try { await getJSON('api/admin/users/' + encodeURIComponent(c.dataset.id), send('PUT', { [c.dataset.key]: c.checked })); if (c.dataset.key === 'is_admin') loadUsers(); }
+  catch (err) { c.checked = !c.checked; admError(err); }
+});
+$('#adm-list').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-reset], button[data-del]'); if (!b || !armed(b, 'Confirmer ?')) return;
+  const { reset, del } = b.dataset; $('#adm-msg').innerHTML = '';
+  try {
+    if (reset) showPassword(await getJSON(`api/admin/users/${encodeURIComponent(reset)}/password`, { method:'POST' }));
+    else await getJSON('api/admin/users/' + encodeURIComponent(del), { method:'DELETE' });
+    loadUsers();
+  } catch (err) { admError(err); }
 });
 
 // ---- Choix de playlists. « dl » : complétées par les prochains téléchargements (mémorisé) ; « sync » : destination de l'import

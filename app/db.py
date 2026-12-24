@@ -54,6 +54,10 @@ def init() -> None:
         _conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, expires REAL)"
         )
+        # Comptes propres à l'orchestrateur (sans Jellyfin). Table à part : l'empreinte ne circule pas avec `users`.
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS local_accounts (user_id TEXT PRIMARY KEY, name_key TEXT UNIQUE, password TEXT)"
+        )
         # Jobs coupés par un redémarrage : on ne les laisse pas « en cours » pour toujours.
         _conn.execute(
             "UPDATE history SET status='failed', detail='interrompu par un redémarrage' "
@@ -166,6 +170,49 @@ def delete_user_sessions(uid: str) -> None:
 def purge_sessions() -> None:
     import time
     _run("DELETE FROM sessions WHERE expires <= ?", (time.time(),))
+
+
+# ---------------------------------------------------------------- comptes propres à l'orchestrateur
+LOCAL_PREFIX = "local-"  # les identifiants Jellyfin sont purement hexadécimaux : aucune confusion possible
+
+
+def local_add(uid: str, name: str, name_key: str, password: str, is_admin: bool) -> bool:
+    """False si le nom est déjà pris."""
+    try:
+        with _lock, _conn:
+            _conn.execute("INSERT INTO local_accounts (user_id, name_key, password) VALUES (?, ?, ?)", (uid, name_key, password))
+            _conn.execute("INSERT INTO users (id, name, is_admin) VALUES (?, ?, ?)", (uid, name, int(is_admin)))
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def local_get(uid: str | None = None, name_key: str | None = None) -> dict | None:
+    return _one("SELECT * FROM local_accounts WHERE user_id = ? OR name_key = ?", (uid, name_key))
+
+
+def local_set_password(uid: str, password: str) -> None:
+    _run("UPDATE local_accounts SET password = ? WHERE user_id = ?", (password, uid))
+
+
+def local_admins() -> int:
+    return _one("SELECT COUNT(*) AS n FROM users u JOIN local_accounts a ON a.user_id = u.id WHERE u.is_admin = 1")["n"]
+
+
+def local_delete(uid: str, heir_id: str, heir_name: str) -> None:
+    with _lock, _conn:
+        _conn.execute("UPDATE syncs SET owner_id = ?, owner_name = ?, active = 0, next_run = NULL WHERE owner_id = ?",
+                      (heir_id, heir_name, uid))
+        for table, col in (("sessions", "user_id"), ("local_accounts", "user_id"), ("users", "id")):
+            _conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (uid,))
+
+
+def adopt(old_id: str, new_id: str, new_name: str) -> None:
+    """Rattache à un compte tout ce qui appartenait à un autre identifiant."""
+    with _lock, _conn:
+        _conn.execute("UPDATE history SET user_id = ?, user_name = ? WHERE user_id = ?", (new_id, new_name, old_id))
+        for table in ("syncs", "sync_history", "playlists"):
+            _conn.execute(f"UPDATE {table} SET owner_id = ?, owner_name = ? WHERE owner_id = ?", (new_id, new_name, old_id))
 
 
 # ---------------------------------------------------------------- playlists (propriétaire des fichiers .m3u)
