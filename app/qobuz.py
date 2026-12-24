@@ -128,9 +128,11 @@ def _env(access: dict | None) -> dict:
 
 
 def _exec(cmd: list[str], access: dict | None = None) -> tuple[int, str]:
-    container = _client().containers.get(config.QOBUZ_CONTAINER)
-    res = container.exec_run(cmd, demux=False, environment=_env(access))
-    return res.exit_code, (res.output or b"").decode("utf-8", "replace")
+    # Appels par NOM de conteneur : un filtre devant Docker (voir README, « Sécurité ») peut n'autoriser que celui-ci.
+    api = _client().api
+    eid = api.exec_create(config.QOBUZ_CONTAINER, cmd, environment=_env(access))["Id"]
+    out = api.exec_start(eid) or b""
+    return api.exec_inspect(eid)["ExitCode"], out.decode("utf-8", "replace")
 
 
 # Téléchargement avec une clé personnelle : config.ini temporaire (copie de celui de qobuz-dl, email/token remplacés),

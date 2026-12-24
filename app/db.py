@@ -159,6 +159,10 @@ def delete_session(token_hash: str) -> None:
     _run("DELETE FROM sessions WHERE token = ?", (token_hash,))
 
 
+def delete_user_sessions(uid: str) -> None:
+    _run("DELETE FROM sessions WHERE user_id = ?", (uid,))
+
+
 def purge_sessions() -> None:
     import time
     _run("DELETE FROM sessions WHERE expires <= ?", (time.time(),))

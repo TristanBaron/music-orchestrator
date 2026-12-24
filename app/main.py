@@ -8,13 +8,12 @@ from typing import Literal
 
 import os
 
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, sources, syncer, theme, ytm
+from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, security, sources, syncer, theme, ytm
 
 
 @asynccontextmanager
@@ -22,12 +21,16 @@ async def lifespan(_app):
     db.init()
     task = asyncio.create_task(library.loop())  # index de la bibliothèque Jellyfin, rafraîchi périodiquement
     sync_task = asyncio.create_task(syncer.loop())  # synchros de playlists arrivées à échéance
+    auth_task = asyncio.create_task(auth.loop())  # comptes Jellyfin supprimés, désactivés ou plus admin
     yield
+    auth_task.cancel()
     task.cancel()
     sync_task.cancel()
 
 
-app = FastAPI(title="Music orchestrator", lifespan=lifespan)
+# Pas de documentation d'API publique : elle décrirait toutes les routes à un visiteur non connecté.
+app = FastAPI(title="Music orchestrator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.middleware("http")(security.middleware)
 STATIC = Path(__file__).parent / "static"
 
 
@@ -43,8 +46,8 @@ async def get_theme(_user: dict = Depends(auth.current_user)):
 
 # ---------------------------------------------------------------- comptes
 class LoginReq(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=1000)
 
 
 def _me(user: dict) -> dict:
@@ -76,8 +79,7 @@ async def me(request: Request):
 async def login(req: LoginReq, request: Request, response: Response):
     if not config.AUTH_ENABLED:
         raise HTTPException(404, "Connexion désactivée")
-    ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0].strip()
-    user = await auth.jellyfin_login(req.username.strip(), req.password, ip)
+    user = await auth.jellyfin_login(req.username.strip(), req.password, auth.client_ip(request))
     auth.open_session(response, request, user)
     return _me({**db.get_user(user["id"])})
 
@@ -121,18 +123,13 @@ class SharedReq(BaseModel):
     use_shared: bool
 
 
-async def _jellyfin_users() -> list[dict]:
-    async with httpx.AsyncClient(base_url=config.JELLYFIN_URL, timeout=15, headers=config.jellyfin_headers()) as c:
-        r = await c.get("/Users")
-        r.raise_for_status()
-        return r.json()
-
-
 @app.get("/api/admin/users")
 async def admin_users(_admin: dict = Depends(auth.admin_user)):
     try:  # tous les comptes Jellyfin, même ceux qui ne se sont jamais connectés ici
-        for u in await _jellyfin_users():
+        users = await auth.jellyfin_users()
+        for u in users:
             db.upsert_user(u["Id"], u["Name"], bool((u.get("Policy") or {}).get("IsAdministrator")))
+        auth.apply_accounts(users)
     except Exception:
         pass
     return [{"id": u["id"], "name": u["name"], "is_admin": bool(u["is_admin"]), "use_shared": bool(u["use_shared"]),
@@ -279,6 +276,8 @@ async def search(q: str, type: Literal["track", "album"] = "track", user: dict =
     q = q.strip()
     if len(q) < 2:
         raise HTTPException(400, "requête trop courte")
+    if len(q) > 300:
+        raise HTTPException(400, "requête trop longue")
     lim = config.SEARCH_LIMIT
     access = auth.qobuz_access(user)
 
@@ -320,9 +319,9 @@ async def library_refresh(_admin: dict = Depends(auth.admin_user)):
 class DownloadReq(BaseModel):
     source: Literal["qobuz", "ytmusic"]
     type: Literal["track", "album"]
-    id: str
-    title: str = ""
-    artist: str = ""
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")   # finit dans une URL passée à qobuz-dl / yubal
+    title: str = Field("", max_length=500)
+    artist: str = Field("", max_length=500)
     duration: int | None = None
     playlists: list[str] = []   # ids (noms de fichiers .m3u) de playlists de GET /api/playlists (10 max)
 

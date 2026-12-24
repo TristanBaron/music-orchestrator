@@ -35,9 +35,17 @@ async def resolve_short(url: str) -> str:
     """Liens courts Deezer (link.deezer.com/s/…) : on suit la redirection vers deezer.com."""
     if not _DEEZER_SHORT.match(url.strip()):
         return url
-    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as c:
-        r = await c.get(url.strip())
-    return str(r.url)
+    url = url.strip()
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as c:
+        for _ in range(5):  # chaque étape doit rester chez Deezer : jamais de requête vers une adresse du réseau local
+            host = httpx.URL(url).host
+            if not (host.endswith(".deezer.com") or host in ("deezer.com", "deezer.page.link")) or parse_url(url):
+                break
+            r = await c.get(url)
+            if not r.is_redirect:
+                break
+            url = str(r.url.join(r.headers["location"]))
+    return url
 
 
 # ------------------------------------------------------------------ Deezer (API publique)

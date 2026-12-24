@@ -414,7 +414,7 @@ def authed(tmp_path, monkeypatch):
     async def jf_users():
         return [{"Id": "ida", "Name": "alice", "Policy": {}}, {"Id": "idb", "Name": "bob", "Policy": {}},
                 {"Id": "idr", "Name": "root", "Policy": {"IsAdministrator": True}}]
-    monkeypatch.setattr(main, "_jellyfin_users", jf_users)
+    monkeypatch.setattr(auth, "jellyfin_users", jf_users)
     seen = []
 
     async def q(query, kind, lim, access=None):
@@ -1051,3 +1051,198 @@ def test_page_assets_served_and_revalidated():
         assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
         again = c.get("/" + path, headers={"If-None-Match": r.headers["etag"]})
         assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+
+
+def _jf_account(uid, name, admin=False, disabled=False):
+    return {"Id": uid, "Name": name, "Policy": {"IsAdministrator": admin, "IsDisabled": disabled}}
+
+
+def test_accounts_follow_jellyfin(authed):
+    from app import auth
+    logged = lambda: authed.get("/api/me").json()
+    login(authed, "root", "pw2")
+    auth.apply_accounts([])                                                          # réponse vide : personne n'est déconnecté
+    assert logged()["authenticated"] and logged()["is_admin"]
+    auth.apply_accounts([_jf_account("idr", "root")])                                # droit admin retiré : effet immédiat
+    assert logged()["authenticated"] and not logged()["is_admin"]
+    assert authed.get("/api/admin/users").status_code == 403
+    auth.apply_accounts([_jf_account("idr", "root", admin=True, disabled=True)])     # compte désactivé
+    assert not logged()["authenticated"] and authed.get("/api/history").status_code == 401
+    assert not db.get_user("idr")["is_admin"]
+    login(authed, "alice", "pw1")
+    auth.apply_accounts([_jf_account("idr", "root", admin=True), _jf_account("ida", "alice")])
+    assert logged()["authenticated"]
+    auth.apply_accounts([_jf_account("idr", "root", admin=True)])                    # compte supprimé
+    assert not logged()["authenticated"]
+
+
+def test_account_loop_survives_jellyfin_down(authed, monkeypatch):
+    from app import auth, config
+    calls = []
+
+    async def users():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("Jellyfin injoignable")
+        return [_jf_account("idr", "root", admin=True)]                              # alice n'existe plus
+    login(authed, "alice", "pw1")
+    monkeypatch.setattr(auth, "jellyfin_users", users)
+
+    monkeypatch.setattr(config, "ACCOUNT_CHECK_MINUTES", 0.0005)
+
+    async def go():
+        task = asyncio.create_task(auth.loop())
+        for _ in range(200):
+            if len(calls) == 1:
+                assert authed.get("/api/me").json()["authenticated"]                 # panne : session conservée
+            if len(calls) >= 3:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+    asyncio.run(go())
+    assert not authed.get("/api/me").json()["authenticated"]
+
+
+# ---------------------------------------------------------------- sécurité
+def test_client_ip_ignores_forged_header():
+    from types import SimpleNamespace as NS
+    from app import auth
+    req = lambda h: NS(headers=h, client=NS(host="172.18.0.2"))
+    assert auth.client_ip(req({"x-forwarded-for": "1.2.3.4, 9.9.9.9"})) == "9.9.9.9"   # seul le proxy écrit la fin
+    assert auth.client_ip(req({})) == "172.18.0.2"
+
+
+def test_login_rate_limits(monkeypatch):
+    from app import auth
+    monkeypatch.setattr(auth, "_fails", {})
+    ok = lambda user, ip: auth._begin_attempt(user, ip)
+
+    def blocked(user, ip):
+        with pytest.raises(main.HTTPException) as e:
+            auth._begin_attempt(user, ip)
+        return e.value.status_code == 429
+    for _ in range(5):
+        ok("Alice", "1.1.1.1")
+    assert blocked("alice", "1.1.1.1")
+    for _ in range(3):
+        ok("alice", "2.2.2.2")()                                                     # essais réussis : non comptés
+    assert len(auth._fails["user:alice"]) == 5
+    for i in range(15):
+        ok(f"compte{i}", "1.1.1.1")
+    assert blocked("encore-un", "1.1.1.1")                                           # une adresse, beaucoup de comptes
+    for i in range(25):
+        ok("alice", f"3.3.3.{i}")
+    assert blocked("alice", "4.4.4.4")                                               # un compte, beaucoup d'adresses
+    old = time.time() - 1000
+    monkeypatch.setattr(auth, "_fails", {k: [old] * len(v) for k, v in auth._fails.items()})
+    ok("alice", "1.1.1.1")                                                           # la limite expire
+
+
+def test_headers_origin_and_size(authed, monkeypatch):
+    from app import config
+    r = authed.get("/")
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self';" in csp and "frame-ancestors" not in csp and r.headers["x-content-type-options"] == "nosniff"
+    monkeypatch.setattr(config, "FRAME_ANCESTORS", "https://jellyfin.exemple.fr")
+    assert "frame-ancestors 'self' https://jellyfin.exemple.fr" in authed.get("/").headers["content-security-policy"]
+    assert authed.get("/api/me").headers["cache-control"] == "no-store"
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert authed.get(path).status_code == 404
+    login(authed, "alice", "pw1")
+    assert authed.post("/api/logout", headers={"Origin": "https://pirate.example"}).status_code == 403
+    assert authed.post("/api/logout", headers={"Origin": "null"}).status_code == 403
+    for site in ("cross-site", "same-site"):                                         # same-site : autre sous-domaine
+        assert authed.post("/api/logout", headers={"Sec-Fetch-Site": site}).status_code == 403
+    assert authed.get("/api/me").json()["authenticated"]
+    # proxy qui remplace Host par l'adresse interne : notre propre page doit continuer à marcher
+    assert authed.post("/api/login", json={"username": "alice", "password": "pw1"}, headers={
+        "Host": "192.168.1.10", "Origin": "https://musique.exemple.fr", "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert authed.post("/api/login", content=b"x" * 70000).status_code == 413
+    assert authed.post("/api/login", content=iter([b"x"])).status_code == 413        # taille non annoncée
+    assert authed.post("/api/logout", headers={"Origin": "http://testserver:8443"}).status_code == 200
+
+
+def test_download_id_is_validated(authed):
+    login(authed, "root", "pw2")
+    for bad in ("../artist/123", "1 -d /etc", "1?x=1", "", "a" * 65, "1\n"):
+        r = authed.post("/api/download", json={"source": "qobuz", "type": "track", "id": bad})
+        assert r.status_code == 422, bad
+
+
+def test_exec_targets_container_by_name(monkeypatch):
+    from types import SimpleNamespace as NS
+    from app import config, qobuz
+    monkeypatch.setattr(config, "QOBUZ_CONTAINER", "qobuz-dl")
+    seen = []
+    api = NS(exec_create=lambda name, cmd, environment: seen.append((name, cmd, environment)) or {"Id": "e1"},
+             exec_start=lambda eid: "é".encode(), exec_inspect=lambda eid: {"ExitCode": 3})
+    monkeypatch.setattr(qobuz, "_client", lambda: NS(api=api))
+    assert qobuz._exec(["ls"], {"token": "T", "email": "e"}) == (3, "é")
+    assert seen == [("qobuz-dl", ["ls"], {"ORCH_QOBUZ_EMAIL": "e", "ORCH_QOBUZ_TOKEN": "T"})]
+
+
+def test_deezer_short_link_never_leaves_deezer(monkeypatch):
+    import httpx
+    seen, target = [], {"to": "http://192.168.1.1/admin"}
+
+    def handler(request):
+        seen.append(request.url.host)
+        return httpx.Response(302, headers={"location": target["to"]})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(sources.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(handler), **k))
+    asyncio.run(sources.resolve_short("https://link.deezer.com/s/abc"))
+    assert seen == ["link.deezer.com"]                                               # l'adresse locale n'est jamais appelée
+    target["to"] = "https://www.deezer.com/fr/playlist/42"
+    assert sources.parse_url(asyncio.run(sources.resolve_short("https://link.deezer.com/s/abc"))) == ("deezer", "42")
+
+
+def test_docker_filter_allows_exactly_what_we_use(monkeypatch):
+    """Vrai client Docker face à un faux Docker qui applique les règles de docker-compose.yml."""
+    import json, re, struct, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+    from app import config, qobuz
+    compose = (Path(__file__).parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    rules = dict(re.findall(r"'-allow(GET|POST)=(.+?)'", compose))
+    monkeypatch.setattr(config, "QOBUZ_CONTAINER", re.search(r"QOBUZ_CONTAINER: (\S+)", compose).group(1))
+    allowed = lambda method, path: bool(re.fullmatch(rules[method], path))
+    refused = []
+
+    class Docker(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self, body, code=200):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def handle_any(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if not allowed(self.command, self.path):
+                refused.append(self.path)
+                return self.answer(b"Forbidden", 403)
+            if self.path.endswith("/start"):
+                data = "sortie é".encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(0.3)                                                      # comme une vraie commande
+                self.wfile.write(struct.pack(">BxxxL", 1, len(data)) + data)
+                return
+            self.answer(json.dumps({"ApiVersion": "1.47", "Id": "ab12", "ExitCode": 0}).encode())
+        do_GET = do_POST = handle_any
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Docker)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("DOCKER_HOST", f"tcp://127.0.0.1:{server.server_port}")
+        assert qobuz._exec(["ls"]) == (0, "sortie é") and refused == []
+    finally:
+        server.shutdown()
+        server.server_close()
+    for path in ("/v1.47/containers/create", "/v1.47/containers/jellyfin/exec", "/v1.47/containers/qobuzdl/exec/../../create",
+                 "/v1.47/containers/ab12/start", "/v1.47/images/create"):
+        assert not allowed("POST", path), path
+    assert not allowed("GET", "/v1.47/containers/json")

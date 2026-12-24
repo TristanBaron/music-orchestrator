@@ -39,9 +39,13 @@ AUTH_ENABLED = bool(JELLYFIN_URL) and os.getenv("AUTH_ENABLED", "true").strip().
 # Chiffre les tokens Qobuz des utilisateurs en base. Vide = clé générée et gardée dans DATA_DIR/secret.key.
 SECRET_KEY = os.getenv("SECRET_KEY", "")
 SESSION_DAYS = int(os.getenv("SESSION_DAYS", "30"))
+# Revérification des comptes auprès de Jellyfin (minutes) : ferme les sessions des comptes supprimés ou désactivés.
+ACCOUNT_CHECK_MINUTES = max(1, int(os.getenv("ACCOUNT_CHECK_MINUTES", "5")))
 # Cookie de session. Page servie dans un iframe sur le même domaine (musique.nas.…) : "lax" suffit.
 # Domaine différent de Jellyfin : COOKIE_SAMESITE=none (impose HTTPS).
 COOKIE_SAMESITE = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+# Adresse(s) publique(s) de Jellyfin, séparées par des espaces : seuls sites autorisés à afficher la page en iframe.
+FRAME_ANCESTORS = " ".join(os.getenv("FRAME_ANCESTORS", "").replace(";", " ").replace(",", " ").split())
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "auto").strip().lower()  # auto | true | false
 
 

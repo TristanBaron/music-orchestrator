@@ -12,6 +12,9 @@ services:
       JELLYFIN_API_KEY: "change-me"     # Jellyfin Dashboard > API Key
       # MAX_PLAYLIST_TRACKS: 500       # Max number of track in a synced playlist, 500 by default. Playlist is troncated if above this number.
 
+      DOCKER_HOST: tcp://docker-proxy:2375   # filtered access to Docker (service below)
+      # FRAME_ANCESTORS: https://jellyfin.example.com   # public address of Jellyfin : only site allowed to embed the page
+
       # --- Accounts (if JELLYFIN_URL is registered) ---
       SECRET_KEY: "change-me-long-random"  # encrypt Qobuz tokens : do not change it afterwards
       MATCH_THRESHOLD: "0.85"
@@ -24,5 +27,28 @@ services:
     volumes:
       - /mnt/tank/media/musics:/music   # same folder as qobuz-dl and yubal ; playlists go in /music/_Playlists
       - /mnt/tank/configs/music-orchestrator:/data
-      - /var/run/docker.sock:/var/run/docker.sock
-    # networks: [media]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [docker-proxy]
+    networks: [default, docker-proxy]     # also add the network shared with yubal / jellyfin if there is one
+
+  # Only component with the Docker socket. Lets through "run a command in the qobuz-dl container", nothing else.
+  docker-proxy:
+    image: ghcr.io/wollomatic/socket-proxy:1
+    container_name: docker-proxy
+    restart: unless-stopped
+    user: "65534:999"                     # 999 = group of the socket : check with  stat -c %g /var/run/docker.sock
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - '-listenip=0.0.0.0'
+      - '-allowfrom=music-orchestrator'   # container_name of the orchestrator
+      - '-allowGET=(/version|/v1\.[0-9]+/exec/[0-9a-f]+/json)'
+      - '-allowPOST=/v1\.[0-9]+/(containers/qobuzdl/exec|exec/[0-9a-f]+/start)'   # qobuzdl = same name as QOBUZ_CONTAINER
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-proxy]              # never publish its port
+
+networks:
+  docker-proxy:
+    internal: true

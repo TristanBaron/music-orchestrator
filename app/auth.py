@@ -3,8 +3,10 @@
 Le mot de passe Jellyfin n'est jamais stocké : il sert uniquement à interroger Jellyfin, puis on garde une session
 (cookie aléatoire, seule son empreinte SHA-256 est en base).
 """
+import asyncio
 import base64
 import hashlib
+import logging
 import os
 import secrets
 import time
@@ -15,6 +17,7 @@ from fastapi import HTTPException, Request, Response
 
 from . import config, db
 
+log = logging.getLogger("auth")
 COOKIE = "orch_session"
 ANON = {"id": "local", "name": "local", "is_admin": 1, "use_shared": 1, "qobuz_email": None, "qobuz_token": None}
 
@@ -54,25 +57,45 @@ def decrypt(blob: str) -> str | None:
 
 # ------------------------------------------------------------------ connexion Jellyfin
 _fails: dict[str, list[float]] = {}
+_WINDOW = 900  # secondes
 
 
-def _check_rate(key: str) -> None:
-    now = time.time()
-    recent = [t for t in _fails.get(key, []) if now - t < 300]
-    _fails[key] = recent
-    if len(recent) >= 5:
+def client_ip(request: Request) -> str:
+    """Le proxy AJOUTE l'adresse réelle à la fin de X-Forwarded-For ; le début est écrit par le client, donc falsifiable."""
+    last = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    return last or (request.client.host if request.client else "?")
+
+
+def _begin_attempt(username: str, ip: str):
+    """Compte l'essai AVANT d'interroger Jellyfin (sinon des essais simultanés passeraient sous la limite).
+    Retourne la fonction qui l'annule, à appeler s'il n'a pas échoué à cause du mot de passe."""
+    now, user = time.time(), username.lower()
+    for k in list(_fails):
+        _fails[k] = [t for t in _fails[k] if now - t < _WINDOW]
+        if not _fails[k]:
+            del _fails[k]
+    # (clé, essais, fenêtre) : même adresse + compte ; une adresse sur plusieurs comptes ; un compte depuis plusieurs adresses
+    limits = ((f"{ip}|{user}", 5, 300), (f"ip:{ip}", 20, _WINDOW), (f"user:{user}", 30, _WINDOW))
+    if any(sum(now - t < window for t in _fails.get(k, [])) >= n for k, n, window in limits):
         raise HTTPException(429, "Trop d'essais, réessaie dans quelques minutes")
+    for k, _n, _w in limits:
+        _fails.setdefault(k, []).append(now)
+
+    def undo():
+        for k, _n, _w in limits:
+            if now in _fails.get(k, []):
+                _fails[k].remove(now)
+    return undo
 
 
 async def jellyfin_login(username: str, password: str, ip: str) -> dict:
-    key = f"{ip}|{username.lower()}"
-    _check_rate(key)
+    undo = _begin_attempt(username, ip)
     try:
         async with httpx.AsyncClient(base_url=config.JELLYFIN_URL, timeout=15) as c:
             r = await c.post("/Users/AuthenticateByName", json={"Username": username, "Pw": password},
                              headers={"Authorization": _CLIENT_HDR})
             if r.status_code in (400, 401, 403):
-                _fails.setdefault(key, []).append(time.time())
+                log.warning("Échec de connexion : compte=%r adresse=%r", username, ip)
                 raise HTTPException(401, "Identifiants Jellyfin incorrects")
             r.raise_for_status()
             data = r.json()
@@ -82,11 +105,48 @@ async def jellyfin_login(username: str, password: str, ip: str) -> dict:
             except httpx.HTTPError:
                 pass
     except httpx.HTTPError as e:
+        undo()
         raise HTTPException(502, f"Jellyfin injoignable : {str(e)[:120]}")
-    _fails.pop(key, None)
+    undo()
     user = data["User"]
     return {"id": user["Id"], "name": user["Name"],
             "is_admin": bool((user.get("Policy") or {}).get("IsAdministrator"))}
+
+
+async def jellyfin_users() -> list[dict]:
+    """Tous les comptes Jellyfin (demande JELLYFIN_API_KEY)."""
+    async with httpx.AsyncClient(base_url=config.JELLYFIN_URL, timeout=15, headers=config.jellyfin_headers()) as c:
+        r = await c.get("/Users")
+        r.raise_for_status()
+        return r.json()
+
+
+def apply_accounts(users: list[dict]) -> None:
+    """Aligne les comptes connus ici sur Jellyfin : droits admin à jour, sessions fermées si supprimé ou désactivé."""
+    if not users:
+        return  # réponse anormale (il reste toujours au moins un admin) : on ne déconnecte personne
+    current = {u["Id"]: u for u in users}
+    for known in db.list_users():
+        u = current.get(known["id"])
+        policy = (u or {}).get("Policy") or {}
+        if u is None or policy.get("IsDisabled"):
+            db.delete_user_sessions(known["id"])
+            if known["is_admin"]:
+                db.upsert_user(known["id"], known["name"], False)
+        else:
+            db.upsert_user(u["Id"], u["Name"], bool(policy.get("IsAdministrator")))
+
+
+async def loop() -> None:
+    """Revérifie les comptes régulièrement. Jellyfin injoignable : rien ne change, on réessaie au tour suivant."""
+    while True:
+        await asyncio.sleep(config.ACCOUNT_CHECK_MINUTES * 60)
+        if not config.AUTH_ENABLED:
+            continue
+        try:
+            apply_accounts(await jellyfin_users())
+        except Exception as e:
+            log.warning("Vérification des comptes Jellyfin impossible : %s", e)
 
 
 def open_session(response: Response, request: Request, user: dict) -> None:
