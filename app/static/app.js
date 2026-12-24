@@ -417,7 +417,7 @@ async function loadSyncs(force) {
   try {
     const r = await fetch('api/syncs'); if (!r.ok) return;
     const txt = await r.text();
-    if (!force && (txt === syncJson || $('#syncs select:focus, #syncs [data-armed="1"]'))) return;  // ne pas redessiner sous la main de l'utilisateur
+    if (!force && (txt === syncJson || document.activeElement.closest('#syncs select') || $('#syncs [data-armed="1"]'))) return;  // ne pas redessiner sous la main de l'utilisateur
     syncJson = txt; syncs = JSON.parse(txt); renderSyncs(); loadSyncHistory();
   } catch (_) {}
 }

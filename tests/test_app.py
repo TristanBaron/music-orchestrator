@@ -958,7 +958,12 @@ def test_sync_api_lifecycle_and_permissions(authed, music, monkeypatch):
     r = authed.post("/api/syncs", json={"url": "https://www.deezer.com/fr/playlist/42", "mode": "sync", "frequency_hours": 6})
     assert r.status_code == 201
     s = r.json()
-    assert s["targets"] == ["alice - Road Trip"] and s["active"] and s["frequency_hours"] == 6 and started == [s["id"]]
+    assert s["targets"] == ["alice - Road Trip"] and s["active"] and s["frequency_hours"] == 6
+    for _ in range(100):  # la synchro part en arrière-plan, parfois juste après la réponse
+        if started:
+            break
+        time.sleep(0.02)
+    assert started == [s["id"]]
     assert (music / "_Playlists" / "alice - Road Trip.m3u").exists()               # nouveau m3u créé
     assert authed.post("/api/syncs", json={"url": "https://www.deezer.com/playlist/42"}).status_code == 409
     # téléchargement unique vers un m3u existant

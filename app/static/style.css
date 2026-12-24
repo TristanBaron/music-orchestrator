@@ -34,12 +34,24 @@ button.on { background:transparent; border-color:var(--accent-ink); color:var(--
 button.warn { background:transparent; border-color:var(--warn); color:var(--warn); }
 button.icon { width:40px; padding:0; }
 @media (hover:hover) {
-  button:hover:not(:disabled), select:hover { background:var(--s3); color:var(--text); }
+  button:hover:not(:disabled), select:hover { background-color:var(--s3); color:var(--text); }
   button.primary:hover:not(:disabled) { background:color-mix(in srgb, var(--accent) 86%, var(--bg)); color:var(--on-accent); }
   button.warn:hover:not(:disabled) { background:color-mix(in srgb, var(--warn) 14%, transparent); color:var(--warn); }
 }
 select { appearance:none; padding-right:34px; max-width:100%; text-overflow:ellipsis; background-image:linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(-45deg, transparent 50%, currentColor 50%); background-size:5px 5px; background-position:right 17px center, right 13px center; background-repeat:no-repeat; }
-select option { background:var(--bg); color:var(--text); }
+select option { background:var(--s2); color:var(--text); }
+/* Liste ouverte aux couleurs du thème. Navigateurs sans « base-select » : liste du système. */
+@supports (appearance:base-select) {
+  select, select::picker(select) { appearance:base-select; }
+  select { align-items:center; }
+  select::picker-icon { display:none; }  /* la flèche est déjà dans le fond du bouton */
+  select::picker(select) { margin:6px 0; padding:6px; background:var(--s2); color:var(--text); border:1px solid var(--line); border-radius:var(--radius); box-shadow:0 12px 32px rgba(0,0,0,.35); }
+  select option { min-height:40px; padding:8px 14px; background:transparent; border-radius:calc(var(--radius) - 4px); font-weight:500; cursor:pointer; }
+  select option::checkmark { display:none; }
+  select option:hover, select option:focus-visible { background:var(--s3); outline:none; }
+  select option:checked { background:var(--accent); color:var(--on-accent); }
+  select option:checked:focus-visible { outline:2px solid var(--accent-ink); outline-offset:2px; }
+}
 input[type=text], input[type=password], input[type=search], input[type=url] { width:100%; min-height:44px; padding:10px 14px; font:inherit; font-size:16px; color:var(--text); background:var(--s2); border:1px solid transparent; border-radius:var(--radius); outline-offset:0; }
 input::placeholder { color:var(--muted); opacity:1; }
 input[type=search]::-webkit-search-cancel-button { filter:grayscale(1); }
