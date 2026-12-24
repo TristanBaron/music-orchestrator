@@ -245,7 +245,9 @@ const LABEL = { queued:'En attente', downloading:'Téléchargement', completed:'
 const fmtDate = t => new Date(t * 1000).toLocaleString('fr-FR', { dateStyle:'short', timeStyle:'short' });
 const seeAll = () => me && me.is_admin && me.auth_enabled;
 function jobRow(j, withDate) {
-  const sub = [j.artist, j.playlist && 'ajouté à ' + j.playlist, seeAll() && j.user_name, j.note].filter(Boolean).map(esc).join(' · ');
+  // Une fois terminé, la note dit déjà dans quelles playlists le titre a été ajouté (ou pourquoi il ne l'a pas été)
+  const target = j.playlist && !(j.status === 'completed' && j.note) && 'playlist : ' + j.playlist;
+  const sub = [j.artist, target, j.note, seeAll() && j.user_name].filter(Boolean).map(esc).join(' · ');
   return `<div class="row hrow"><div class="state ${j.status}" title="${LABEL[j.status] || ''}">${icon(STATE_ICON[j.status] || 'down')}</div><div class="meta">
     <div class="title">${esc(j.title || j.id)}</div>
     <div class="sub">${sub}</div>

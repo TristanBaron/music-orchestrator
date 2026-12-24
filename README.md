@@ -9,7 +9,11 @@ Quand un téléchargement se termine, un scan Jellyfin est déclenché (regroup�
    Les conteneurs doivent partager un réseau docker (sinon mettre les IP du NAS).
 3. `docker compose up -d --build` puis ouvrir `http://IP_NAS:8099`.
 4. Plugin Custom Tabs dans Jellyfin : créer un onglet avec
-   `<iframe src="http://IP_NAS:8099" style="width:100%;height:calc(100vh - 140px);border:0"></iframe>`
+   ```html
+   <iframe src="http://IP_NAS:8099" style="position:absolute;left:0;width:100%;height:calc(100dvh - 100px);border:0"
+     onload="const m=[...document.querySelectorAll('.skinHeader,.headerTabs,.MuiAppBar-root')],o=new ResizeObserver(()=>{if(!this.offsetWidth)return;this.style.marginTop=0;const y=this.getBoundingClientRect().top+scrollY,t=Math.max(y,...m.map(e=>e.getBoundingClientRect().bottom));this.style.marginTop=t-y+'px';this.style.height='calc(100dvh - '+t+'px)'});[this,...m].forEach(e=>o.observe(e))"></iframe>
+   ```
+   L'`onload` place la page juste sous le menu de Jellyfin et l'étend jusqu'en bas de l'écran, sur PC comme sur mobile.
    (si Jellyfin est en HTTPS, l'orchestrateur doit l'être aussi : mixed content bloqué sinon).
 5. Les dossiers de sortie de qobuz-dl et yubal doivent être dans une bibliothèque Musique Jellyfin.
 
@@ -17,11 +21,11 @@ Quand un téléchargement se termine, un scan Jellyfin est déclenché (regroup�
 
 La page reprend les couleurs, l'arrondi et la police du thème Jellyfin, sans réglage : elle lit le **CSS personnalisé** du serveur (Tableau de bord > Général) et mesure les couleurs obtenues. Testé avec Abyss, ElegantFin, Scyfin, un thème clair et Jellyfin sans thème. Changer de thème ou de couleur d'accentuation suffit : la page suit au prochain chargement (5 min de cache au plus).
 
-Limite : un thème ou une couleur choisis **dans le navigateur** (préférences d'affichage, CSS personnalisé local, plugin de couleurs) ne sont pas dans le CSS du serveur. Dans ce cas, ajouter cet `onload` à l'iframe de l'onglet Custom Tabs ; il n'envoie à la page que la couleur d'accentuation, qui devient prioritaire :
+Limite : un thème ou une couleur choisis **dans le navigateur** (préférences d'affichage, CSS personnalisé local, plugin de couleurs) ne sont pas dans le CSS du serveur. Dans ce cas, utiliser cette version de l'iframe dans l'onglet Custom Tabs ; en plus d'ajuster la hauteur, elle n'envoie à la page que la couleur d'accentuation, qui devient prioritaire :
 
 ```html
-<iframe src="https://musique.exemple.fr" style="width:100%;height:calc(100vh - 140px);border:0"
-  onload="const s=getComputedStyle(document.documentElement);const a=['--abyss-accent','--accentColor','--primary-accent-color','--jf-palette-primary-main'].map(v=>s.getPropertyValue(v).trim()).find(Boolean);if(a)this.contentWindow.postMessage({orchAccent:a},'*')"></iframe>
+<iframe src="https://musique.exemple.fr" style="position:absolute;left:0;width:100%;height:calc(100dvh - 100px);border:0"
+  onload="const m=[...document.querySelectorAll('.skinHeader,.headerTabs,.MuiAppBar-root')],o=new ResizeObserver(()=>{if(!this.offsetWidth)return;this.style.marginTop=0;const y=this.getBoundingClientRect().top+scrollY,t=Math.max(y,...m.map(e=>e.getBoundingClientRect().bottom));this.style.marginTop=t-y+'px';this.style.height='calc(100dvh - '+t+'px)'});[this,...m].forEach(e=>o.observe(e));const s=getComputedStyle(document.documentElement);const a=['--abyss-accent','--accentColor','--primary-accent-color','--jf-palette-primary-main'].map(v=>s.getPropertyValue(v).trim()).find(Boolean);if(a)this.contentWindow.postMessage({orchAccent:a},'*')"></iframe>
 ```
 
 La page a deux adresses : `/#recherche` et `/#synchro`. La seconde peut servir à un onglet Custom Tabs séparé.
