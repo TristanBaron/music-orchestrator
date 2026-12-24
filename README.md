@@ -13,6 +13,19 @@ Quand un téléchargement se termine, un scan Jellyfin est déclenché (regroup�
    (si Jellyfin est en HTTPS, l'orchestrateur doit l'être aussi : mixed content bloqué sinon).
 5. Les dossiers de sortie de qobuz-dl et yubal doivent être dans une bibliothèque Musique Jellyfin.
 
+## Apparence (thème Jellyfin)
+
+La page reprend les couleurs, l'arrondi et la police du thème Jellyfin, sans réglage : elle lit le **CSS personnalisé** du serveur (Tableau de bord > Général) et mesure les couleurs obtenues. Testé avec Abyss, ElegantFin, Scyfin, un thème clair et Jellyfin sans thème. Changer de thème ou de couleur d'accentuation suffit : la page suit au prochain chargement (5 min de cache au plus).
+
+Limite : un thème ou une couleur choisis **dans le navigateur** (préférences d'affichage, CSS personnalisé local, plugin de couleurs) ne sont pas dans le CSS du serveur. Dans ce cas, ajouter cet `onload` à l'iframe de l'onglet Custom Tabs ; il n'envoie à la page que la couleur d'accentuation, qui devient prioritaire :
+
+```html
+<iframe src="https://musique.exemple.fr" style="width:100%;height:calc(100vh - 140px);border:0"
+  onload="const s=getComputedStyle(document.documentElement);const a=['--abyss-accent','--accentColor','--primary-accent-color','--jf-palette-primary-main'].map(v=>s.getPropertyValue(v).trim()).find(Boolean);if(a)this.contentWindow.postMessage({orchAccent:a},'*')"></iframe>
+```
+
+La page a deux adresses : `/#recherche` et `/#synchro`. La seconde peut servir à un onglet Custom Tabs séparé.
+
 ## API
 - `GET /api/search?q=...&type=track|album&dedupe=true`
 - `POST /api/download` `{source, type, id, title, artist}`
@@ -35,7 +48,7 @@ Dès que `JELLYFIN_URL` est défini, la page demande une connexion avec un compt
 
 ## Playlists (.m3u)
 
-Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un sélecteur « playlist active » apparaît : chaque téléchargement terminé (Qobuz ou yubal) est ajouté au `.m3u` choisi, créé au besoin depuis la page.
+Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un bouton « Ajouter à une playlist » apparaît sous la recherche : chaque téléchargement terminé (Qobuz ou yubal) est ajouté au `.m3u` choisi, créé au besoin depuis la page. Ce choix est mémorisé et ne concerne pas les imports, qui ont le leur.
 
 - Fichiers dans `MUSIC_DIR/_Playlists`, chemins **relatifs** (`../Artiste/Album/01.flac`), lisibles par Jellyfin et Navidrome.
 - Perso : `alice - Road trip.m3u` (alice et les admins) ; partagée : `Road trip.m3u` (tous). Un `.m3u` déjà présent est traité comme partagé.
@@ -45,11 +58,11 @@ Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un sélecteur «
 
 ## Synchronisation de playlists
 
-Section « Importer une playlist » : colle un lien de playlist **Qobuz, YouTube Music, Deezer ou Spotify**.
+Page « Synchronisation » : colle un lien de playlist **Qobuz, YouTube Music, Deezer ou Spotify**.
 
-- **Destination** : un nouveau `.m3u` au nom de la playlist, ou les playlists cochées dans « Playlists : … » (m3u existants).
-- **Téléchargement unique** ou **Synchroniser** (vérification toutes les 6 h / chaque jour / chaque semaine, modifiable ensuite). On peut arrêter, reprendre ou supprimer une synchro à tout moment ; supprimer ne touche ni aux fichiers audio ni aux `.m3u`.
-- Pour chaque titre : déjà dans la bibliothèque (index des tags, mis à jour automatiquement) → sinon Qobuz → sinon YouTube Music (yubal). Les titres introuvables sont listés dans « Détails » et réessayés à chaque synchro.
-- **Miroir** (option par synchro) : retire du `.m3u` les titres supprimés de la source, mais uniquement ceux que la synchro y avait ajoutés. Jamais les fichiers audio, jamais tes ajouts manuels.
-- Les téléchargements d'une synchro ne remplissent pas l'historique ; le résultat est dans la carte de la synchro.
+- **Destination** : un nouveau `.m3u` au nom de la playlist, ou des playlists existantes choisies avec le bouton « Vers : … ».
+- **Une seule fois** ou **Garder synchronisée** (vérification toutes les 6 h / chaque jour / chaque semaine, modifiable ensuite). On peut mettre en pause, reprendre ou supprimer une synchro à tout moment ; supprimer ne touche ni aux fichiers audio ni aux `.m3u`.
+- Pour chaque titre : déjà dans la bibliothèque (index des tags, mis à jour automatiquement) → sinon Qobuz → sinon YouTube Music (yubal). Les titres introuvables sont listés dans « Voir les problèmes » et réessayés à chaque synchro.
+- **Retirer les titres supprimés de la source** (miroir, option par synchro) : retire du `.m3u` les titres supprimés de la source, mais uniquement ceux que la synchro y avait ajoutés. Jamais les fichiers audio, jamais tes ajouts manuels.
+- **Titres téléchargés** : historique propre aux synchros, en bas de la page, filtrable par playlist (bouton « Historique » de chaque carte). Il est séparé de l'historique des téléchargements manuels, commence avec cette version et survit à la suppression d'une synchro.
 - Limites : 500 titres par playlist ; Spotify passe par la page d'intégration publique (non officielle, ~100 titres max, peut changer) ; playlists privées non lisibles.

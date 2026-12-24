@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, sources, syncer, ytm
+from . import auth, config, db, deezer, jobs, library, matching, playlists, qobuz, sources, syncer, theme, ytm
 
 
 @asynccontextmanager
@@ -34,6 +34,11 @@ STATIC = Path(__file__).parent / "static"
 @app.get("/api/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/api/theme")
+async def get_theme(_user: dict = Depends(auth.current_user)):
+    return {"css": await theme.css()}
 
 
 # ---------------------------------------------------------------- comptes
@@ -191,6 +196,12 @@ async def list_syncs(user: dict = Depends(auth.current_user)):
     return [_sync_view(r, user) for r in rows]
 
 
+@app.get("/api/syncs/history")
+async def sync_history(sync_id: str | None = None, limit: int = 100, user: dict = Depends(auth.current_user)):
+    """Titres téléchargés par les synchros (séparés de l'historique des téléchargements manuels)."""
+    return db.sync_history(None if user["is_admin"] else user["id"], sync_id, min(max(limit, 1), 2000))
+
+
 @app.post("/api/syncs", status_code=201)
 async def create_sync(req: SyncReq, user: dict = Depends(auth.current_user)):
     if not playlists.enabled():
@@ -201,7 +212,7 @@ async def create_sync(req: SyncReq, user: dict = Depends(auth.current_user)):
         raise HTTPException(400, "Lien non reconnu : colle un lien de playlist Qobuz, YouTube Music, Deezer ou Spotify")
     provider, pid = parsed
     if db.sync_find(user["id"], provider, pid):
-        raise HTTPException(409, "Cette playlist est déjà importée (voir la liste ci-dessous)")
+        raise HTTPException(409, "Cette playlist est déjà importée (voir la liste des synchronisations)")
     access = auth.qobuz_access(user)
     if provider == "qobuz" and access is None:
         raise HTTPException(403, "Pas de clé Qobuz : ajoute la tienne dans « Mon compte » pour lire une playlist Qobuz")
@@ -400,9 +411,21 @@ async def history(limit: int = 200, user: dict = Depends(auth.current_user)):
     return db.recent(min(max(limit, 1), 1000), None if user["is_admin"] else user["id"])
 
 
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+# Le navigateur revérifie la page, le CSS et le JS à chaque chargement (304 si inchangés) : après une mise à jour,
+# il ne peut pas mélanger un ancien app.js avec une nouvelle page.
+NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+class FreshStatic(StaticFiles):
+    def file_response(self, *args, **kwargs):
+        r = super().file_response(*args, **kwargs)
+        r.headers.update(NO_CACHE)
+        return r
+
+
+app.mount("/static", FreshStatic(directory=STATIC), name="static")
 
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers=NO_CACHE)

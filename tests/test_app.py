@@ -865,11 +865,16 @@ def test_sync_downloads_falls_back_and_writes_m3u(music, monkeypatch):
     assert paths == ["../Radiohead/Q/Creep.flac", "../Radiohead/Deja/Exists.flac", "../Radiohead/Y/Karma Police.opus"]  # ordre de la source
     row = db.sync_get(sid)
     assert row["status"] == "idle" and row["next_run"] > time.time() + 23 * 3600  # prochaine vérification dans 24 h
+    # historique de la synchro : seulement les titres téléchargés, avec leur source réelle
+    hist = [(h["title"], h["source"], h["sync_id"], h["sync_title"]) for h in db.sync_history("ida")]
+    assert hist == [("Karma Police", "ytmusic", sid, "Ma liste"), ("Creep", "qobuz", sid, "Ma liste")]
+    assert db.recent() == []   # l'historique principal n'est pas touché
     # seconde passe : rien n'est re-téléchargé, le titre manquant est réessayé
     dl.clear()
     asyncio.run(syncer.run(sid, _src("Creep", "Exists", "Karma Police", "Introuvable")))
     rep = _json.loads(db.sync_get(sid)["report"])
     assert dl == [] and rep["downloaded"] == 0 and rep["present"] == 3 and rep["added"] == 0
+    assert len(db.sync_history("ida")) == 2
     libindex.reset()
 
 
@@ -988,3 +993,56 @@ def test_sync_api_lifecycle_and_permissions(authed, music, monkeypatch):
     assert authed.delete(f"/api/syncs/{one}").status_code == 200
     assert len(authed.get("/api/syncs").json()) == 1
     assert (music / "_Playlists" / "Existante.m3u").exists()                     # les playlists restent
+
+def test_sync_history_endpoint_filters_and_permissions(authed):
+    for sid, uid, name in (("s1", "ida", "alice"), ("s2", "ida", "alice"), ("s3", "idb", "bob")):
+        db.sync_history_add({"id": sid, "title": sid, "owner_id": uid, "owner_name": name}, "T-" + sid, "X", None, "qobuz", 1.0)
+    assert authed.get("/api/syncs/history").status_code == 401
+    login(authed, "alice", "pw1")
+    assert [h["title"] for h in authed.get("/api/syncs/history").json()] == ["T-s2", "T-s1"]
+    assert [h["title"] for h in authed.get("/api/syncs/history", params={"sync_id": "s1"}).json()] == ["T-s1"]
+    assert authed.get("/api/syncs/history", params={"sync_id": "s3"}).json() == []   # synchro d'un autre
+    assert len(authed.get("/api/syncs/history", params={"limit": 1}).json()) == 1
+    db.sync_delete("s1")
+    assert len(authed.get("/api/syncs/history").json()) == 2                         # l'historique survit à la synchro
+    authed.post("/api/logout")
+    login(authed, "root", "pw2")
+    assert len(authed.get("/api/syncs/history").json()) == 3
+
+
+def test_theme_css_cached_and_survives_jellyfin_down(authed, monkeypatch):
+    import httpx
+    from app import theme
+    calls, state = [], {"down": False}
+
+    def handler(request):
+        calls.append(request.url.path)
+        if state["down"]:
+            raise httpx.ConnectError("down")
+        return httpx.Response(200, text=":root{--abyss-accent:1,2,3}")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(theme, "_cache", None)
+    monkeypatch.setattr(theme.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(handler), **k))
+    assert authed.get("/api/theme").status_code == 401
+    login(authed, "alice", "pw1")
+    assert authed.get("/api/theme").json() == {"css": ":root{--abyss-accent:1,2,3}"}
+    authed.get("/api/theme")
+    assert calls == ["/Branding/Css"]                                                # mis en cache
+    state["down"] = True
+    monkeypatch.setattr(theme, "TTL", 0)
+    assert "1,2,3" in authed.get("/api/theme").json()["css"]                         # dernière valeur connue
+    monkeypatch.setattr(theme, "_cache", None)
+    r = authed.get("/api/theme")
+    assert r.status_code == 200 and r.json() == {"css": ""}
+
+
+def test_page_assets_served_and_revalidated():
+    c = TestClient(main.app)
+    page = c.get("/")
+    assert page.headers["cache-control"] == "no-cache"
+    for path in ("static/style.css", "static/app.js"):
+        assert f'"{path}"' in page.text                                              # chemin relatif : marche derrière un proxy
+        r = c.get("/" + path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+        again = c.get("/" + path, headers={"If-None-Match": r.headers["etag"]})
+        assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"

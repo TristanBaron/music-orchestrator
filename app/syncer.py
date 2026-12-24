@@ -155,9 +155,11 @@ async def _run(sync_id: str, preloaded: dict | None) -> None:
                     report["present"] += 1
                 else:
                     try:
-                        path, tags, _how = await _acquire(tr, access)
+                        path, tags, how = await _acquire(tr, access)
                         await asyncio.to_thread(libindex.add, path, tags)
                         report["downloaded"] += 1
+                        db.sync_history_add({**sync, "title": data["title"] or sync["title"]}, tr["title"], tr["artist"],
+                                            tags.get("album"), "ytmusic" if how == "yubal" else "qobuz", time.time())
                         downloaded_any = True
                     except Missing:
                         report["missing"].append({"title": tr["title"], "artist": tr["artist"]})

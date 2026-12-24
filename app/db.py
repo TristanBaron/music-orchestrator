@@ -46,6 +46,10 @@ def init() -> None:
             "CREATE TABLE IF NOT EXISTS sync_tracks (sync_id TEXT, ref TEXT, title TEXT, artist TEXT, path TEXT, "
             "state TEXT, added_to TEXT, PRIMARY KEY (sync_id, ref))"
         )
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS sync_history (id INTEGER PRIMARY KEY AUTOINCREMENT, sync_id TEXT, sync_title TEXT, "
+            "owner_id TEXT, owner_name TEXT, title TEXT, artist TEXT, album TEXT, source TEXT, created REAL)"
+        )
         _conn.execute("UPDATE syncs SET status='idle' WHERE status='running'")  # synchro coupée par un redémarrage
         _conn.execute(
             "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, expires REAL)"
@@ -234,6 +238,27 @@ def tracks_get(sid: str) -> dict[str, dict]:
 def track_save(sid: str, ref: str, title: str, artist: str, path: str | None, state: str, added_to: str = "[]") -> None:
     _run("INSERT OR REPLACE INTO sync_tracks (sync_id, ref, title, artist, path, state, added_to) VALUES (?,?,?,?,?,?,?)",
          (sid, ref, title, artist, path, state, added_to))
+
+
+def sync_history_add(sync: dict, title: str, artist: str, album: str | None, source: str, created: float) -> None:
+    """Un titre téléchargé par une synchro. Conservé même si la synchro est supprimée (les fichiers restent aussi)."""
+    try:
+        _run("INSERT INTO sync_history (sync_id, sync_title, owner_id, owner_name, title, artist, album, source, created) "
+             "VALUES (?,?,?,?,?,?,?,?,?)",
+             (sync["id"], sync["title"], sync["owner_id"], sync["owner_name"], title, artist, album, source, created))
+    except sqlite3.Error:
+        pass  # l'historique ne doit jamais casser un téléchargement
+
+
+def sync_history(owner_id: str | None = None, sync_id: str | None = None, limit: int = 100) -> list[dict]:
+    """owner_id=None : toutes les synchros (admin). Du plus récent au plus ancien."""
+    if _conn is None:
+        return []
+    with _lock:
+        rows = _conn.execute(
+            "SELECT * FROM sync_history WHERE (? IS NULL OR owner_id = ?) AND (? IS NULL OR sync_id = ?) "
+            "ORDER BY id DESC LIMIT ?", (owner_id, owner_id, sync_id, sync_id, limit)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def track_delete(sid: str, ref: str) -> None:
