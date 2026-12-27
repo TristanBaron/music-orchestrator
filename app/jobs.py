@@ -1,13 +1,15 @@
 """Suivi des demandes de téléchargement (en mémoire) et dispatch vers qobuz-dl / yubal."""
 import asyncio
+import os
 import time
 import uuid
 
 import httpx
 
-from . import config, db, jellyfin, libindex, matching, playlists, qobuz, ytm
+from . import config, db, jellyfin, libindex, library, matching, playlists, qobuz, ytm
 
 JOBS: dict[str, dict] = {}
+ALREADY = "Déjà dans la bibliothèque, rien téléchargé"
 _index_lock = asyncio.Lock()          # une seule lecture de la bibliothèque à la fois (la première peut être longue)
 _locks: dict[str, asyncio.Lock] = {}  # un seul qobuz-dl à la fois PAR compte Qobuz (rate limit + base de suivi)
 
@@ -55,8 +57,8 @@ async def _run(job: dict, req: dict, access: dict | None, runner) -> None:
 
 
 async def _use_owned(job: dict, req: dict, rescan: bool = True) -> bool:
-    """Titre destiné à une playlist et déjà dans la bibliothèque : on garde le fichier existant, sans télécharger
-    (qobuz-dl ignorerait ce titre et rien ne serait ajouté). Sans playlist choisie, un re-téléchargement reste possible."""
+    """Titre destiné à une playlist et déjà dans la bibliothèque : on garde le fichier existant, sans télécharger.
+    Sans playlist choisie, un re-téléchargement reste possible."""
     if req["type"] != "track" or not job["playlist_files"]:
         return False
     wanted = (req.get("title", ""), req.get("artist", ""), req.get("duration"))
@@ -70,9 +72,38 @@ async def _use_owned(job: dict, req: dict, rescan: bool = True) -> bool:
         return False  # index illisible : téléchargement normal
     if not hit:
         return False
-    job.update(status="completed", progress=1.0, note="Déjà dans la bibliothèque, rien téléchargé")
+    job.update(status="completed", progress=1.0, note=ALREADY)
     job["owned_file"] = hit
     return True
+
+
+async def _finish(job: dict, owned: tuple[str, dict] | None) -> str:
+    """Retrouve le ou les fichiers obtenus, les indexe et complète les playlists. Retourne la note à afficher : un
+    téléchargement « réussi » qui n'a rien apporté doit se voir."""
+    notes, track = [], job["type"] == "track"
+    if owned:
+        picked = [owned]
+    else:  # marge de 3 s : horloge / horodatage des fichiers
+        picked = await asyncio.to_thread(playlists.downloaded, job, job["created"] - 3)
+        if picked and track:
+            await asyncio.to_thread(libindex.add, *picked[0])
+        else:  # album (les fichiers déjà là comptent aussi), ou rien de nouveau : on relit le dossier
+            async with _index_lock:
+                await asyncio.to_thread(libindex.scan)
+        if not picked:
+            if track:
+                hit = await asyncio.to_thread(libindex.find, job["title"], job["artist"], job.get("duration"))
+                picked = [hit] if hit else []
+                present = bool(hit)
+            else:
+                present = bool(await asyncio.to_thread(library.album_files, job))
+            notes.append(ALREADY if present else "Attention : aucun nouveau fichier trouvé dans le dossier musique")
+    if picked and track:
+        job["path"] = os.path.relpath(picked[0][0], config.MUSIC_DIR).replace(os.sep, "/")
+    if job.get("playlist_files"):
+        notes.append(await asyncio.to_thread(playlists.add_to, job["playlist_files"], picked) if picked
+                     else "Playlists : rien ajouté")
+    return " · ".join(notes)
 
 
 async def _guard(job: dict, coro):
@@ -81,15 +112,12 @@ async def _guard(job: dict, coro):
     except Exception as e:
         job.update(status="failed", detail=str(e)[:400])
     owned = job.pop("owned_file", None)
-    if job["status"] == "completed" and job.get("playlist_files"):
+    if job["status"] == "completed" and playlists.enabled():
         try:
-            if owned:
-                note = await asyncio.to_thread(playlists.add_to, job["playlist_files"], [owned])
-            else:  # marge de 3 s : horloge / horodatage des fichiers
-                note = await asyncio.to_thread(playlists.add_after_download, job["playlist_files"], job, job["created"] - 3)
-        except Exception as e:  # la playlist ne doit jamais faire échouer un téléchargement réussi
-            note = f"Playlist : échec ({str(e)[:80]})"
-        job["note"] = f"{job['note']} · {note}" if job["note"] else note
+            note = await _finish(job, owned)
+        except Exception as e:  # le repérage du fichier ne doit jamais faire échouer un téléchargement réussi
+            note = f"{'Playlist' if job.get('playlist_files') else 'Vérification du fichier'} : échec ({str(e)[:80]})"
+        job["note"] = " · ".join(x for x in (job["note"], note) if x)
     db.save(job)
     if job["status"] == "completed":
         jellyfin.schedule_refresh()
@@ -117,7 +145,7 @@ async def _run_ytmusic(job: dict, req: dict, access: dict | None):
             # Titre possédé sous le nom que lui donne Qobuz (la bibliothèque vient d'être relue)
             if await _use_owned(job, {**req, **{k: best.get(k) for k in ("title", "artist", "duration")}}, rescan=False):
                 return
-            job.update(source="qobuz", note="Trouvé sur Qobuz, téléchargé en qualité Qobuz")
+            job.update(source="qobuz", note="Trouvé aussi sur Qobuz : version Qobuz choisie")
             return await _run_qobuz(job, {**req, "id": best["id"], "source": "qobuz"}, access)
     except Exception:
         pass  # Qobuz indisponible : on continue avec yubal

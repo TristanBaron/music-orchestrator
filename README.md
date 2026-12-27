@@ -93,7 +93,19 @@ Avec `MUSIC_DIR` (dossier musique monté dans l'orchestrateur), un bouton « Ajo
 - Perso : `alice - Road trip.m3u` (alice et les admins) ; partagée : `Road trip.m3u` (tous). Un `.m3u` déjà présent est traité comme partagé.
 - Les nouveaux fichiers sont repérés par date puis filtrés par leurs tags (mutagen) : un autre téléchargement simultané n'est pas ajouté.
 - Un **titre** déjà dans la bibliothèque est ajouté sans être téléchargé à nouveau : le fichier existant est retrouvé par ses tags, comme pour les synchros. Pour le re-télécharger, décocher les playlists. La première recherche lit les tags de toute la bibliothèque et peut être longue.
-- Un **album** déjà présent (qobuz-dl l'ignore) n'est pas ajouté : aucun nouveau fichier n'apparaît.
+- Un **album** déjà présent (qobuz-dl saute ses fichiers) n'est pas ajouté : aucun nouveau fichier n'apparaît.
+
+
+## Titres déjà téléchargés
+
+Avec `MUSIC_DIR`, l'étiquette « Déjà téléchargé » dépend uniquement des fichiers présents dans ce dossier, reconnus par leurs tags. Il est relu au démarrage, puis toutes les 10 minutes (`LIBRARY_REFRESH_MINUTES`) ; seuls les fichiers nouveaux ou modifiés sont ouverts.
+
+- **Fichier supprimé à la main** : l'étiquette disparaît à la recherche suivante et le titre peut être retéléchargé. Un album incomplet affiche « Partiel · 10/12 titres », et le retélécharger ne reprend que les fichiers manquants.
+- **Synchros** : un titre supprimé mais toujours dans la playlist source est retéléchargé au passage suivant. Pour l'éviter, le retirer aussi de la source ou mettre la synchro en pause.
+- **`.m3u`** : la ligne d'un fichier supprimé est conservée ; elle refonctionne si le fichier revient au même endroit.
+- **Fichier déplacé** : toujours reconnu. Le retélécharger quand même crée un second fichier à l'emplacement d'origine.
+- Après un téléchargement sans nouveau fichier, l'historique l'indique (« Déjà dans la bibliothèque » ou « Attention : aucun nouveau fichier trouvé »).
+- La musique rangée hors de `MUSIC_DIR` n'a pas d'étiquette. Sans `MUSIC_DIR`, ou pendant la toute première lecture du dossier, l'étiquette vient de Jellyfin et de l'historique, qui se souvient aussi des fichiers supprimés.
 
 
 ## Synchronisation de playlists

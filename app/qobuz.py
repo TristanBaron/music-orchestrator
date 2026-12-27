@@ -191,7 +191,9 @@ def run_download(url: str, access: dict | None = None) -> tuple[bool, str]:
     if access and access.get("token"):
         cmd = ["python", "-c", _USER_DL_SCRIPT, *extra]
     else:
-        cmd = ["python", "-m", "qobuz_dl", "dl", *extra]
+        # --no-db : la liste interne de qobuz-dl ignorerait un titre dont le fichier a été supprimé. Les fichiers encore
+        # présents à leur place sont de toute façon sautés.
+        cmd = ["python", "-m", "qobuz_dl", "dl", "--no-db", *extra]
     code, out = _exec(cmd, access)
     tail = out.strip()[-400:]
     ok = code == 0 and "Traceback" not in out and "Invalid url" not in out

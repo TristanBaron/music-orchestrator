@@ -527,7 +527,7 @@ def test_user_download_script_env_not_argv(monkeypatch):
     ok, _ = qobuz.run_download("https://play.qobuz.com/track/1", {"key": "user:x", "email": "e@x", "token": "s3cr3t-value"})
     assert ok and "s3cr3t-value" not in " ".join(seen["cmd"]) and seen["env"]["ORCH_QOBUZ_TOKEN"] == "s3cr3t-value"
     qobuz.run_download("https://play.qobuz.com/track/1", {"key": "shared", "email": None, "token": None})
-    assert seen["cmd"][:4] == ["python", "-m", "qobuz_dl", "dl"] and seen["env"] == {}
+    assert seen["cmd"][:5] == ["python", "-m", "qobuz_dl", "dl", "--no-db"] and seen["env"] == {}
 
 
 # ---------------- Playlists ----------------
@@ -1501,3 +1501,130 @@ def test_password_rescue_command(local, capsys):
     new = capsys.readouterr().out.split(" : ")[1].split()[0]
     assert local.get("/api/history").status_code == 401
     assert login(local, "chef", new).status_code == 200
+
+
+# ---------------------------------------------------------------- fichiers supprimés à la main
+def _disk_library(music, monkeypatch, files):
+    """files : {chemin relatif: (titre, artiste, album, artiste d'album, durée)} créés sur le disque puis indexés."""
+    from app import library, playlists as pl
+    tags = {_audio(music, rel): dict(zip(("title", "artist", "album", "albumartist", "duration"), t)) for rel, t in files.items()}
+    monkeypatch.setattr(pl, "read_tags", lambda p: tags.get(p) or {})
+    # Jellyfin et l'historique affirment tout posséder : ils ne doivent plus compter
+    monkeypatch.setitem(library._state, "index", library.build(_lib_items()))
+    libindex.scan()
+    return library
+
+
+def _state(lib, r):
+    asyncio.run(lib.annotate([r]))
+    return (r.get("owned") or {}).get("state")
+
+
+def test_deleted_track_loses_its_label_at_once(music, monkeypatch):
+    lib = _disk_library(music, monkeypatch, {"R/PH/02.flac": ("Creep", "Radiohead", "Pablo Honey", "Radiohead", 238)})
+    db.save({"id": "h", "source": "qobuz", "type": "track", "title": "Creep", "artist": "Radiohead", "status": "completed",
+             "created": 1, "item_source": "qobuz", "item_id": "1", "duration": 238, "path": "R/PH/02.flac"})
+    assert _state(lib, _res()) == "complete"
+    os.remove(music / "R/PH/02.flac")
+    assert _state(lib, _res()) is None                                               # sans attendre de nouvelle lecture
+    _audio(music, "R/PH/02.flac")
+    assert _state(lib, _res()) == "complete"
+
+
+def test_old_history_without_file_does_not_count(music, monkeypatch):
+    lib = _disk_library(music, monkeypatch, {})
+    row = {"id": "h", "source": "qobuz", "type": "track", "title": "Autre nom", "artist": "X", "status": "completed",
+           "created": 1, "item_source": "qobuz", "item_id": "77"}
+    db.save(row)
+    assert _state(lib, _res(id="77", title="Nom Qobuz", artist="Y")) is None
+    # fichier connu mais aux tags différents du résultat : retrouvé grâce à l'historique
+    _audio(music, "R/x.flac")
+    db.save({**row, "path": "R/x.flac"})
+    assert _state(lib, _res(id="77", title="Nom Qobuz", artist="Y")) == "complete"
+
+
+def test_moved_track_is_still_owned(music, monkeypatch):
+    t = ("Creep", "Radiohead", "Pablo Honey", "Radiohead", 238)
+    lib = _disk_library(music, monkeypatch, {"A/02.flac": t, "Favoris/02.flac": t})
+    os.remove(music / "A/02.flac")
+    assert _state(lib, _res()) == "complete"
+    assert libindex.find("Creep", "Radiohead", 238)[0] == str(music / "Favoris" / "02.flac")
+
+
+def test_album_count_follows_files(music, monkeypatch):
+    lib = _disk_library(music, monkeypatch, {f"R/OK/{i:02d}.flac": (f"T{i}", "Radiohead", "OK Computer", "Radiohead", 200) for i in range(12)}
+                        | {"Z/GH/01.flac": ("T", "Zed", "OK Computer", "", 200)})
+    album = lambda: _res(type="album", title="OK Computer", tracks=12, duration=None)
+    assert _state(lib, album()) == "complete"
+    os.remove(music / "R/OK/00.flac"); os.remove(music / "R/OK/01.flac")
+    r = album()
+    assert _state(lib, r) == "partial" and (r["owned"]["have"], r["owned"]["total"]) == (10, 12)
+    shutil.rmtree(music / "R")
+    assert _state(lib, album()) is None
+
+
+def test_index_stays_searchable_during_scan_and_survives_missing_mount(music, monkeypatch):
+    _disk_library(music, monkeypatch, {"a.flac": ("Creep", "Radiohead", "PH", "Radiohead", 238)})
+    during = []
+    _audio(music, "b.flac")
+    libindex.scan(tagger=lambda p: during.append(libindex.find("Creep", "Radiohead", 238)) or {})  # bloquerait sinon
+    assert during[0]
+    for f in ("a.flac", "b.flac"):
+        os.rename(music / f, music.parent / f)
+    assert libindex.scan()["removed"] == 0 and libindex.find("Creep", "Radiohead", 238) is None     # montage absent
+    os.rename(music.parent / "a.flac", music / "a.flac")
+    assert libindex.find("Creep", "Radiohead", 238)
+
+
+def _job(req, user):
+    """Attend la fin complète du travail (note comprise)."""
+    async def go():
+        j = jobs.submit(req, user, ACCESS)
+        await asyncio.gather(*(t for t in asyncio.all_tasks() if t is not asyncio.current_task()))
+        return j
+    return asyncio.run(go())
+
+
+def test_redownload_after_deletion_and_honest_notes(music, monkeypatch):
+    from app import library
+    dl, user, plist, paths = _owned_world(music, monkeypatch)
+    libindex.scan()
+    creep = lambda: {"source": "qobuz", "type": "track", "id": "q-Creep", "title": "Creep", "artist": "Radiohead", "duration": 200}
+    assert _state(library, creep()) == "complete"
+    os.remove(music / OWNED_REL[3:])
+    assert _state(library, creep()) is None
+    j = _job(_req([]), user)
+    assert j["path"] == "Radiohead/Q/Creep.flac" and j["note"] == "" and dl == [("qobuz", "Creep")]
+    assert _state(library, creep()) == "complete"                                    # sans attendre la prochaine lecture
+    # qobuz-dl réussit sans rien écrire : fichier déjà là, puis fichier absent
+    os.utime(music / "Radiohead/Q/Creep.flac", (1, 1))
+    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url, access=None: (True, "ok"))
+    monkeypatch.setattr(jobs.playlists, "new_files", lambda since: [])
+    j = _job(_req([]), user)
+    assert (j["status"], j["note"]) == ("completed", jobs.ALREADY)
+    os.remove(music / "Radiohead/Q/Creep.flac")
+    j = _job(_req([plist]), user)
+    assert j["status"] == "completed" and "aucun nouveau fichier" in j["note"] and "rien ajouté" in j["note"] and paths() == []
+    assert db.recent()[0]["path"] is None
+
+
+def test_album_download_notes(music, monkeypatch):
+    _disk_library(music, monkeypatch, {"R/OK/01.flac": ("T1", "Radiohead", "OK Computer", "Radiohead", 200)})
+    monkeypatch.setattr(jobs.qobuz, "run_download", lambda url, access=None: (True, "ok"))
+    monkeypatch.setattr(jobs.playlists, "new_files", lambda since: [])
+    monkeypatch.setattr(jobs.jellyfin, "schedule_refresh", lambda: None)
+    user = {"id": "ida", "name": "alice", "is_admin": 0, "use_shared": 1}
+    req = {"source": "qobuz", "type": "album", "id": "a1", "title": "OK Computer", "artist": "Radiohead", "playlists": []}
+    assert _job(req, user)["note"] == jobs.ALREADY
+    assert "aucun nouveau fichier" in _job({**req, "title": "Kid A"}, user)["note"]
+
+
+def test_sync_downloads_deleted_track_again_from_qobuz(music, monkeypatch):
+    dl = _fake_world(music, monkeypatch)
+    sid, target = _mk_sync(music)
+    asyncio.run(syncer.run(sid, _src("Creep")))
+    os.remove(music / "Radiohead/Q/Creep.flac")
+    asyncio.run(syncer.run(sid, _src("Creep")))
+    assert dl == [("qobuz", "Creep")] * 2 and os.path.exists(music / "Radiohead/Q/Creep.flac")
+    lines = [l for l in (music / "_Playlists" / target).read_text().splitlines() if not l.startswith("#")]
+    assert lines == ["../Radiohead/Q/Creep.flac"]                                    # même emplacement : pas de doublon

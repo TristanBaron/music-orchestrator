@@ -8,9 +8,10 @@ from . import config
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 FIELDS = ("id", "source", "type", "title", "artist", "status", "detail", "note", "created",
-          "item_source", "item_id", "duration", "user_id", "user_name", "playlist")
+          "item_source", "item_id", "duration", "user_id", "user_name", "playlist", "path")
 _NEW_COLUMNS = (("item_source", "TEXT"), ("item_id", "TEXT"), ("duration", "REAL"),
-                ("user_id", "TEXT"), ("user_name", "TEXT"), ("playlist", "TEXT"))
+                ("user_id", "TEXT"), ("user_name", "TEXT"), ("playlist", "TEXT"),
+                ("path", "TEXT"))  # titre : fichier obtenu, relatif à MUSIC_DIR
 
 
 def init() -> None:

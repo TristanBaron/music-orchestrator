@@ -21,11 +21,13 @@ async def lifespan(_app):
     db.init()
     accounts.announce_setup()
     task = asyncio.create_task(library.loop())  # index de la bibliothèque Jellyfin, rafraîchi périodiquement
+    disk_task = asyncio.create_task(library.disk_loop())  # fichiers du dossier musique
     sync_task = asyncio.create_task(syncer.loop())  # synchros de playlists arrivées à échéance
     auth_task = asyncio.create_task(auth.loop())  # comptes Jellyfin supprimés, désactivés ou plus admin
     yield
     auth_task.cancel()
     task.cancel()
+    disk_task.cancel()
     sync_task.cancel()
 
 

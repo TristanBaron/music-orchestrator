@@ -256,14 +256,9 @@ def create_unique(name: str, shared: bool, user: dict) -> dict:
     raise FileExistsError("Trop de playlists portent ce nom")
 
 
-def add_after_download(filenames: list[str], job: dict, since: float) -> str:
-    """Appelé quand un téléchargement est terminé : ajoute les nouveaux fichiers à chaque playlist choisie
-    (repérage fait une seule fois). Retourne la note à afficher dans l'historique."""
-    files = new_files(since)
-    picked = select(job["type"], job.get("title", ""), job.get("artist", ""), job.get("duration"), files)
-    if not picked:
-        return "Playlists : aucun nouveau fichier reconnu (déjà présent ?), rien ajouté"
-    return add_to(filenames, picked)
+def downloaded(job: dict, since: float) -> list[tuple[str, dict]]:
+    """Fichiers [(chemin, tags)] apparus depuis `since` et correspondant à ce téléchargement."""
+    return select(job["type"], job.get("title", ""), job.get("artist", ""), job.get("duration"), new_files(since))
 
 
 def add_to(filenames: list[str], picked: list[tuple[str, dict]]) -> str:
